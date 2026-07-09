@@ -17,6 +17,12 @@ function checkSpravka(payload, letter) {
 
   const errors = [];
 
+  // 0. Курс EUR/UAH — студент вписує сам, перевіряємо проти дня завантаження/розвантаження
+  const expectedRate = parseFloat(letter.expected_rate_freight);
+  if (expectedRate > 0 && rateFr > 0 && Math.abs(rateFr - expectedRate) > 0.015) {
+    errors.push({ type: 'rate', msg: 'невірний курс EUR/UAH' });
+  }
+
   // Розрахунок очікуваних значень
   const freightUAH = freightEur * rateFr;
   const expectedFeeUAH = (freightEur - carrierEur) * rateFr;
@@ -37,9 +43,9 @@ function checkSpravka(payload, letter) {
   // 3. Після кордону ±10%
   const afterPercent = expectedAfter > 0 ? Math.abs(afterUAH - expectedAfter) / expectedAfter * 100 : 0;
   if (afterPercent > 10) errors.push({ type: 'after', msg: 'невірна сума після кордону' });
-  // 4. EXW — у примітках має бути рядок про навантажувальні роботи
+  // 4. EXW — навантажувальні роботи входять у транспортні послуги (або еквівалентний зміст)
   const isEXW = (letter.incoterms || '').toUpperCase().includes('EXW');
-  if (isEXW && !/навантаж/i.test(notes)) {
+  if (isEXW && !/навантаж|транспортн.*послуг|вартість.*транспорт|входить.*транспорт/i.test(notes)) {
     errors.push({ type: 'exw', msg: 'не вказано навантажувальні роботи (EXW)' });
   }
   // 5. Страхування — у примітках має бути згадка (нова перевірка 25c)
@@ -92,6 +98,10 @@ const PHRASES = {
   spravka_insurance: [
     'Допишіть "страхування не проводилось", чекаю нову',
   ],
+  spravka_rate: [
+    'У довідці невірний курс EUR/UAH — перевірте дату завантаження/розвантаження в календарі',
+    'Курс у довідці не відповідає курсу на потрібний день, виправте будь ласка',
+  ],
   // помилки рахунку/акту
   doc_missing: [
     'В документі не вистачає даних (номера авто / дата...), виправте будь ласка',
@@ -118,9 +128,10 @@ function buildReplyText(docType, result) {
 
   if (docType === 'spravka') {
     const types = (result.errors || []).map(e => e.type);
-    // пріоритет: страхування → EXW → сума/before/after
+    // пріоритет: страхування → EXW → курс → сума/before/after
     if (types.includes('insurance')) return pick(PHRASES.spravka_insurance);
     if (types.includes('exw')) return pick(PHRASES.spravka_exw);
+    if (types.includes('rate')) return pick(PHRASES.spravka_rate);
     return pick(PHRASES.spravka_sum);
   }
   // рахунок / акт

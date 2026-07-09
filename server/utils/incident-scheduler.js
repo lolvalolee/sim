@@ -23,6 +23,7 @@ const { v4: uuidv4 } = require('uuid');
 const db = require('../db');
 const scenariosLib = require('./incident-scenarios');
 const documentChecker = require('./document-checker');
+const { getExpectedFreightRate } = require('./spravka-utils');
 const simTime = require('./sim-time');
 
 // Один сим-час = 10 хв реального (день 120хв = 12 сим-год 9:00-21:00)
@@ -604,9 +605,28 @@ function runDueDocumentChecks(sessionIdFilter) {
     if (session.paused) continue; // на паузі — чекаємо
 
     try {
-      const letter = db.prepare('SELECT dirs, dist_to_border, dist_after_border, incoterms FROM letters WHERE id=?').get(doc.letter_id);
+      const letterRow = db.prepare('SELECT dirs, dist_to_border, dist_after_border, incoterms FROM letters WHERE id=?').get(doc.letter_id);
+      const sessionFull = db.prepare('SELECT start_date, rates FROM sessions WHERE id=?').get(doc.session_id);
+      const app = db.prepare(`
+        SELECT border_crossing, load_date, unload_date FROM applications
+        WHERE session_id=? AND letter_id=? ORDER BY updated_at DESC LIMIT 1
+      `).get(doc.session_id, doc.letter_id);
+      let v2 = null;
+      try { v2 = db.prepare('SELECT rate_basis FROM letters_v2 WHERE letter_id=?').get(doc.letter_id); } catch (e) {}
+      const rateInfo = getExpectedFreightRate({
+        startDate: sessionFull?.start_date,
+        ratesJson: sessionFull?.rates,
+        rateBasis: v2?.rate_basis,
+        loadDate: app?.load_date,
+        unloadDate: app?.unload_date,
+      });
+      const letter = {
+        ...(letterRow || {}),
+        expected_rate_freight: rateInfo.expected_rate,
+        border_crossing: app?.border_crossing || '',
+      };
       let payload = {}; try { payload = JSON.parse(doc.payload_json || '{}'); } catch (e) {}
-      const result = documentChecker.checkDocument(doc.doc_type, payload, letter || {});
+      const result = documentChecker.checkDocument(doc.doc_type, payload, letter);
       const text = documentChecker.buildReplyText(doc.doc_type, result);
       const nowIso = new Date().toISOString();
       const timeStr = new Date().toLocaleTimeString('uk', { hour: '2-digit', minute: '2-digit' });

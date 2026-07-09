@@ -8,6 +8,7 @@ const followupScheduler = require('../utils/followup-scheduler');
 const incidentScheduler = require('../utils/incident-scheduler');
 const incidentScenarios = require('../utils/incident-scenarios');
 const documentChecker = require('../utils/document-checker');
+const { getExpectedFreightRate } = require('../utils/spravka-utils');
 const routeMatcher = require('../utils/route-matcher');
 const simTime = require('../utils/sim-time');
 const sessionProfit = require('../utils/session-profit');
@@ -3041,7 +3042,7 @@ router.post('/charges/:chargeId/ack', STU, (req, res) => {
 
 // GET /api/student/orders/:letterId/doc-context
 // Повертає всі дані потрібні для генерації документів по рейсу:
-// реквізити замовника, перевізника, фрахти, кордон, відстані
+// реквізити замовника, перевізника, фрахти, кордон (з заявки), відстані
 router.get('/orders/:letterId/doc-context', STU, (req, res) => {
   const session = getSession(req.user.id);
   if (!session) return res.status(404).json({ error: 'No session' });
@@ -3055,6 +3056,12 @@ router.get('/orders/:letterId/doc-context', STU, (req, res) => {
     FROM letters WHERE id=?
   `).get(letterId);
   if (!letter) return res.status(404).json({ error: 'letter_not_found' });
+
+  // Заявка — кордон і дати для довідки
+  const app = db.prepare(`
+    SELECT border_crossing, load_date, unload_date FROM applications
+    WHERE session_id=? AND letter_id=? ORDER BY updated_at DESC LIMIT 1
+  `).get(session.id, letterId);
 
   // Перевізник з угоди
   const op = db.prepare('SELECT carrier_id, client_freight, client_agreed_price, carrier_freight, carrier_plate, vehicle_data FROM order_progress WHERE session_id=? AND letter_id=?').get(session.id, letterId);
@@ -3073,15 +3080,30 @@ router.get('/orders/:letterId/doc-context', STU, (req, res) => {
   let v2 = null;
   try { v2 = db.prepare('SELECT * FROM letters_v2 WHERE letter_id=?').get(letterId) || null; } catch(e){}
 
+  const rateInfo = getExpectedFreightRate({
+    startDate: session.start_date,
+    ratesJson: session.rates,
+    rateBasis: (v2 && v2.rate_basis) || 'завантаження',
+    loadDate: app?.load_date,
+    unloadDate: app?.unload_date,
+  });
+
+  const borderFromApp = app?.border_crossing || '';
+
   res.json({
     letter_id: letter.id,
     dirs,
     is_import: v2 ? (v2.direction === 'імпорт') : (dirs.length && dirs[dirs.length - 1] === 'UA'),
-    border_name: (v2 && v2.border_short) || letter.border_name || '',
+    border_name: borderFromApp || (v2 && v2.border_short) || letter.border_name || '',
+    border_crossing: borderFromApp,
+    load_date: app?.load_date || '',
+    unload_date: app?.unload_date || '',
     dist_to_border: (v2 && v2.km_before_border) || letter.dist_to_border || 0,
     dist_after_border: (v2 && v2.km_after_border) || letter.dist_after_border || 0,
     incoterms: (v2 && v2.incoterms) || letter.incoterms || '',
     rate_basis: (v2 && v2.rate_basis) || 'завантаження',
+    expected_rate_freight: rateInfo.expected_rate,
+    rate_date: rateInfo.rate_date,
     freight_ref: (v2 && v2.freight_ref) || null,
     client: {
       name: letter.company || '',

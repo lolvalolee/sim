@@ -8777,9 +8777,30 @@ const DOCAA_DETAILS = {
 };
 
 function getRate(ord){
-  // Get EUR/UAH rate for load date from S.rates
+  // Legacy fallback — для довідки використовуй getRateForSpravka(ctx, o)
   const dayIdx=(S.timerDay||1)-1;
   return (S.rates&&S.rates[dayIdx])||41.5;
+}
+
+// Курс для довідки: день завантаження або розвантаження (rate_basis), не поточний timerDay
+function getSpravkaRateDayIdx(ctx, o) {
+  const basis = String(ctx?.rate_basis || 'завантаження').toLowerCase();
+  const dateStr = basis.includes('розван')
+    ? (o?.unload_date || ctx?.unload_date || o?.load_date || ctx?.load_date)
+    : (o?.load_date || ctx?.load_date || o?.unload_date || ctx?.unload_date);
+  if (!dateStr || !S.startDate) return Math.max(0, (S.timerDay || 1) - 1);
+  const start = parseStartDateUA(S.startDate);
+  const [d, m, y] = dateStr.split('.').map(Number);
+  if (!d || !m || !y || !start || isNaN(start)) return Math.max(0, (S.timerDay || 1) - 1);
+  const target = new Date(y, m - 1, d);
+  start.setHours(0, 0, 0, 0);
+  target.setHours(0, 0, 0, 0);
+  return Math.max(0, Math.round((target - start) / 86400000));
+}
+
+function getRateForSpravka(ctx, o) {
+  if (ctx?.expected_rate_freight) return Number(ctx.expected_rate_freight);
+  return ensureRateForDay(getSpravkaRateDayIdx(ctx, o));
 }
 
 // ── ЗАЯВКА ДЛЯ ПЕРЕВІЗНИКА ────────────────────────────────────
@@ -8891,9 +8912,11 @@ async function loadAppDataForDoc(appId) {
     freight_carrier: ctx.carrier?.freight || appData.freight_carrier || 0,
     plate_truck: ctx.carrier?.plate_truck || appData.plate_truck || '',
     plate_trailer: ctx.carrier?.plate_trailer || appData.plate_trailer || '',
-    load_address: appData.load_address || '',
-    unload_address: appData.unload_address || '',
-    border: ctx.border_name || appData.border || '',
+    load_address: appData.load_address || app.load_address || '',
+    unload_address: appData.unload_address || app.unload_address || '',
+    load_date: app.load_date || appData.load_date || '',
+    unload_date: app.unload_date || appData.unload_date || '',
+    border: app.border_crossing || appData.border || ctx.border_crossing || ctx.border_name || '',
     cargo: appData.cargo || '',
     spravka: null, // буде встановлено після створення довідки
     _appId: appId, // для подальших викликів
@@ -8977,9 +9000,15 @@ async function generateSpravka(idx){
     if (r.ok) ctx = await r.json();
   } catch(e){}
   if (!ctx) { notify('Не вдалось завантажити дані рейсу', 'err'); return; }
+  if (!o.load_date) o.load_date = ctx.load_date;
+  if (!o.unload_date) o.unload_date = ctx.unload_date;
+  if (!o.border) o.border = ctx.border_crossing || ctx.border_name || '';
 
   const feeEur = (o.freight_client - o.freight_carrier).toFixed(2);
   const isImport = ctx.is_import;
+  const hintRate = getRateForSpravka(ctx, o);
+  const rateBasisLabel = ctx.rate_basis === 'розвантаження' ? 'розвантаження' : 'завантаження';
+  const rateDateHint = ctx.rate_date || o.load_date || o.unload_date || '';
 
   const mo=document.createElement('div');
   mo.className='modal-ov';
@@ -8989,7 +9018,10 @@ async function generateSpravka(idx){
     ${!isImport ? `<div style="background:rgba(220,68,68,.1);border:1px solid rgba(220,68,68,.3);border-radius:8px;padding:10px 12px;margin-bottom:14px;font-size:12px;color:var(--t2)">⚠ Це рейс з України (експорт). Довідка тут не потрібна — її роблять для розмитнення в Україні.</div>` : ''}
 
     <div style="background:var(--bg3);border-radius:8px;padding:12px;margin-bottom:14px">
-      <div style="font-size:11px;color:var(--t3);text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px">Фрахти і курси${ctx.rate_basis ? ` <span style="color:var(--acc);text-transform:none;letter-spacing:0">· курс на дату ${ctx.rate_basis==='розвантаження'?'розвантаження':'завантаження'}</span>` : ''}</div>
+      <div style="font-size:11px;color:var(--t3);text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px">Фрахти і курси <span style="color:var(--acc);text-transform:none;letter-spacing:0">· курс на дату ${rateBasisLabel}${rateDateHint ? ' (' + rateDateHint + ')' : ''}</span></div>
+      <div style="font-size:11px;color:var(--t3);margin-bottom:10px;padding:8px 10px;background:var(--bg2);border-radius:6px">
+        Курс з календаря на цей день: <strong style="color:var(--t1)">${hintRate.toFixed(2)}</strong> — впишіть курс самостійно у поля нижче
+      </div>
 
       <div class="form-group" style="margin-bottom:10px">
         <label class="form-label">Фрахт замовника</label>
@@ -9075,8 +9107,10 @@ async function submitSpravka(idx){
   }
 
   // 25c: без миттєвої перевірки — зберігаємо локально, генеруємо HTML, надсилаємо.
-  // Перевірку зробить замовник через 1–20 сим-хв (cron + document-checker).
-  o.spravka = { before, after, fee, totalUAH: Math.round(o.freight_client*rateFr), rate: rateFr, notes, ctx };
+  o.spravka = { before, after, fee, totalUAH: Math.round(o.freight_client*rateFr), rate: rateFr, rate_carrier: rateC, notes, ctx };
+  o._rateClient = String(rateFr);
+  o._rateCarrier = String(rateC);
+  if (o._appId) _appRates[o._appId] = { client: String(rateFr), carrier: String(rateC) };
   mo?.remove();
   renderSpravkaDoc(idx, ctx, { before, after, fee, rateFr, notes });
 }
@@ -9087,7 +9121,7 @@ function renderSpravkaDoc(idx, ctx, vals){
   const today = formatSimDate();
   const fromCity = (o.load_address||'').split(',').slice(-2).join(',').trim();
   const toCity = (o.unload_address||'').split(',').slice(-2).join(',').trim();
-  const border = ctx.border_name || 'Краківець';
+  const border = o.border || ctx.border_crossing || ctx.border_name || '';
   const contract = ctx.client?.contract || '№ 001 від 01.01.2018р.';
 
   const html_doc=`<!DOCTYPE html><html lang="uk"><head><meta charset="UTF-8">
@@ -9195,7 +9229,7 @@ async function generateDocWithGaps(idx, docType){
   const fields = {
     truck_plate: o.plate_truck || ctx.carrier?.plate_truck || '',
     trailer_plate: o.plate_trailer || ctx.carrier?.plate_trailer || '',
-    border: ctx.border_name || '',
+    border: o.border || ctx.border_crossing || ctx.border_name || '',
     doc_date: formatSimDate(),
   };
 
@@ -9688,26 +9722,29 @@ function previewAndSend(docHtml, subject, orderIdx, docType){
   mo.className='modal-ov';
   mo.style.alignItems='flex-start';
   mo.style.padding='20px';
+  mo._docHtml = docHtml;
+  mo._subject = subject;
+  mo._orderIdx = orderIdx;
+  mo._docType = docType;
   mo.onclick=e=>{if(e.target===mo)mo.remove();};
   mo.innerHTML=`<div style="background:var(--bg2);border:1px solid var(--b2);border-radius:var(--r3);padding:20px;width:100%;max-width:800px;max-height:90vh;display:flex;flex-direction:column;gap:12px">
     <div style="display:flex;justify-content:space-between;align-items:center">
       <div style="font-size:14px;font-weight:700">Попередній перегляд</div>
-      <button onclick="this.closest('.modal-ov').remove()" style="background:none;border:none;color:var(--t3);font-size:22px;cursor:pointer">×</button>
+      <button type="button" onclick="this.closest('.modal-ov').remove()" style="background:none;border:none;color:var(--t3);font-size:22px;cursor:pointer;line-height:1">×</button>
     </div>
     <div style="flex:1;overflow:auto;border:1px solid var(--b1);border-radius:var(--r);background:#fff">
       <iframe id="doc-preview" style="width:100%;height:500px;border:none"></iframe>
     </div>
     <div style="display:flex;gap:8px;align-items:center">
-      <button class="btn primary" style="flex:1" onclick="sendDocToClient(${orderIdx},'${docType}',${JSON.stringify(subject).replace(/'/g,"\\'")},'${btoa(unescape(encodeURIComponent(docHtml)))}')">
+      <button type="button" class="btn primary" style="flex:1" onclick="sendDocFromPreview(this)">
         📤 Надіслати замовнику
       </button>
-      <button class="btn" onclick="this.closest('.modal-ov').remove()">Закрити</button>
+      <button type="button" class="btn" onclick="this.closest('.modal-ov').remove()">Закрити</button>
     </div>
   </div>`;
   document.body.appendChild(mo);
-  // Load into iframe
   setTimeout(()=>{
-    const iframe=document.getElementById('doc-preview');
+    const iframe=mo.querySelector('#doc-preview');
     if(iframe){
       iframe.contentDocument.open();
       iframe.contentDocument.write(docHtml);
@@ -9716,14 +9753,24 @@ function previewAndSend(docHtml, subject, orderIdx, docType){
   },100);
 }
 
-function sendDocToClient(orderIdx, docType, subject, docHtmlB64){
-  const o=(S.savedOrders||[])[orderIdx]; if(!o) return;
-  // Find email thread for this client
-  const em=S.emails.find(e=>e.company===o.client_name||e.from===o.client_name);
-  if(!em){notify('Не знайдено листування з '+o.client_name,'err');return;}
+function sendDocFromPreview(btn){
+  const mo = btn.closest('.modal-ov');
+  if (!mo) return;
+  sendDocToClient(mo._orderIdx, mo._docType, mo._subject, mo._docHtml);
+}
 
-  // Decode document
-  const docHtml=decodeURIComponent(escape(atob(docHtmlB64)));
+function sendDocToClient(orderIdx, docType, subject, docHtml){
+  const o=(S.savedOrders||[])[orderIdx]; if(!o) return;
+  let em=null;
+  if (o.letterId) em = S.emails.find(e => e.orderId === o.letterId);
+  if (!em && o.client_name) {
+    const cn = o.client_name.trim().toLowerCase();
+    em = S.emails.find(e =>
+      (e.company && e.company.trim().toLowerCase() === cn) ||
+      (e.from && e.from.trim().toLowerCase() === cn)
+    );
+  }
+  if(!em){notify('Не знайдено листування з '+(o.client_name||'замовником'),'err');return;}
 
   // Open send dialog
   document.querySelector('.modal-ov')?.remove();
@@ -9798,7 +9845,7 @@ async function doSendDoc(emailOrderId, orderIdx, docType, btn){
     if (docType === 'spravka' && o?.spravka) {
       payload = {
         before: o.spravka.before, after: o.spravka.after, fee: o.spravka.fee,
-        rate_freight: o.spravka.rate, rate_carrier: o._rateCarrier ? parseFloat(o._rateCarrier) : o.spravka.rate,
+        rate_freight: o.spravka.rate, rate_carrier: o.spravka.rate_carrier || (o._rateCarrier ? parseFloat(o._rateCarrier) : o.spravka.rate),
         freight_eur: o.freight_client, carrier_freight_eur: o.freight_carrier,
         notes: o.spravka.notes || body || '',
       };
