@@ -3057,7 +3057,7 @@ router.get('/orders/:letterId/doc-context', STU, (req, res) => {
   if (!letter) return res.status(404).json({ error: 'letter_not_found' });
 
   // Перевізник з угоди
-  const op = db.prepare('SELECT carrier_id, carrier_freight, carrier_plate, vehicle_data FROM order_progress WHERE session_id=? AND letter_id=?').get(session.id, letterId);
+  const op = db.prepare('SELECT carrier_id, client_freight, client_agreed_price, carrier_freight, carrier_plate, vehicle_data FROM order_progress WHERE session_id=? AND letter_id=?').get(session.id, letterId);
   let carrier = null;
   if (op?.carrier_id) {
     carrier = db.prepare('SELECT id, name, person, phone, nationality, edrpou, address FROM carriers WHERE id=?').get(op.carrier_id);
@@ -3101,7 +3101,7 @@ router.get('/orders/:letterId/doc-context', STU, (req, res) => {
       plate_truck: chat?.plate_truck || '',
       plate_trailer: chat?.plate_trailer || '',
     } : null,
-    freight_client: letter.freight_amount || 0,
+    freight_client: op?.client_freight || op?.client_agreed_price || letter.freight_amount || 0,
   });
 });
 

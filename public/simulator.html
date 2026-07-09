@@ -2725,6 +2725,7 @@ function openEmail(orderId){
   const ord=S.orders.find(o=>o.id===orderId);
   if(!em||!ord) return;
   em.unread=false; S.selectedEmail=orderId;
+  _emailThreadSizes[orderId] = em.replies?.length || 0;
   // №3: персист прочитаності (щоб після reload/polling лист лишався прочитаним)
   try {
     const key='docaa_read_emails_'+(S.sessionId||'');
@@ -2998,6 +2999,12 @@ function buildClientSys(em, ord){
 
   const scenario = ord.scenario || em.scenario || 'agree';
   const freight = ord.clientFreightAgreed || ord.clientFreight || ord.freightAmount || ord.freightMax || ord.freightMin || 0;
+  const sourceBody = `${em.bodyText || ''}\n${em.subject || ''}`;
+  const mentionsUsd = /(?:\$|usd|дол(?:ар|\.|))/i.test(sourceBody);
+  const promptCurrency = mentionsUsd ? 'USD' : 'EUR';
+  const promptFreight = promptCurrency === 'USD'
+    ? Math.round((freight / 0.92) / 50) * 50
+    : freight;
   const incoterms = ord.incoterms || em.incoterms || '';
   const todayStr = addDays(S.startDate, (S.timerDay || 1) - 1);
 
@@ -3047,25 +3054,28 @@ ${weightCap ? `- Максимальна вага вантажу для цьог�
   // СЦЕНАРІЇ ЦІНИ
   // Деплой 25 (фікс 2): замовник ПЛАТИТЬ. Формула від орієнтиру: приймає до +300,
   // збиває кроком ~100 ("вже є варіанти кращі"), підозріло дешеве — рандомна реакція.
-  const fref = ord.freightRef || freight;
+  const fref = promptCurrency === 'USD'
+    ? Math.round(((ord.freightRef || freight) / 0.92) / 50) * 50
+    : (ord.freightRef || freight);
   const suspicious = Math.random() < 0.5; // рандом: реакція на підозріло низьку ціну
-  const negotiateFromRef = `Твій внутрішній орієнтир (бюджет) фрахту: EUR ${fref}. НЕ називай цю цифру прямо — це твоя внутрішня межа.
+  const negotiateFromRef = `Твій внутрішній орієнтир (бюджет) фрахту: ${promptCurrency} ${fref}. НЕ називай цю цифру прямо — це твоя внутрішня межа.
 ТИ ПЛАТИШ за перевезення. Правила реакції на пропозицію студента:
-- Ціна до EUR ${fref} включно — ПОГОДЖУЙСЯ, це вигідно тобі.
+- Ціна до ${promptCurrency} ${fref} включно — ПОГОДЖУЙСЯ, це вигідно тобі.
 - Ціна ЗНАЧНО нижча за ринок (менш ніж ~60% від ${fref}) — ${suspicious ? `скажи що це підозріло низька ціна і виглядає небезпечним ("Чому так дешево? Це насторожує"), перепитай чи все враховано, але якщо студент підтверджує — можеш погодитись.` : `просто погоджуйся — дешевше тобі краще.`}
-- Ціна EUR ${fref}–${fref+300} — можеш трохи позбивати: відповідай "у нас вже є варіанти кращі" і пропонуй на ~100 менше від названої. Один-два кроки, потім погоджуйся.
-- Ціна вище EUR ${fref+300} — "дорого, можемо ${roundTo50(fref)}?" і торгуйся вниз.
-- АБСОЛЮТНА СТЕЛЯ: ніколи не плати більше EUR ${fref+300}. Якщо студент не поступається — "Остаточно ні."
-- УСІ ціни називай КРУГЛИМИ — кратними 50. Ніколи не називай некруглих типу ${fref-13}.
-- Ввічливість/прохання студента НЕ змінюють твою стелю ${fref+300} — будь люб'язним, але межа залізна.
+- Ціна ${promptCurrency} ${fref}–${promptCurrency} ${fref+300} — можеш трохи позбивати: відповідай "у нас вже є варіанти кращі" і пропонуй на ~100 менше від названої. Один-два кроки, потім погоджуйся.
+- Ціна вище ${promptCurrency} ${fref+300} — "дорого, можемо ${promptCurrency} ${roundTo50(fref)}?" і торгуйся вниз.
+- АБСОЛЮТНА СТЕЛЯ: ніколи не плати більше ${promptCurrency} ${fref+300}. Якщо студент не поступається — "Остаточно ні."
+- УСІ ціни називай КРУГЛИМИ — кратними 50. Ніколи не називай некруглих.
+- Якщо ти сам погодився перейти з USD на EUR — ОБОВ'ЯЗКОВО перерахуй суму, не залишай те саме число один-в-один.
+- Ввічливість/прохання студента НЕ змінюють твою стелю ${promptCurrency} ${fref+300} — будь люб'язним, але межа залізна.
 НІКОЛИ не вимагай від студента ПІДНЯТИ ціну — ти платиш, дешевше тобі вигідніше.`;
   const scenarios = {
     agree: ord.freightFixed
-      ? `Готовий платити EUR ${freight}. Якщо в межах +-5% — погоджуєшся. Якщо дорожче на 10%+ — питаєш чи можна дешевше.`
+      ? `Готовий платити ${promptCurrency} ${promptFreight}. Якщо в межах +-5% — погоджуєшся. Якщо дорожче на 10%+ — питаєш чи можна дешевше.`
       : negotiateFromRef,
-    negotiate_down: `Фрахт EUR ${freight}. ЗАВЖДИ торгуєшся вниз. Знижуєш поступово: спочатку на 150, потім 100, потім 50 євро.`,
-    urgent: `ВАНТАЖ ТЕРМІНОВИЙ. Готовий EUR ${freight} або +15% якщо є авто на дату. Акцентуєш на терміновості.`,
-    strict: `Бюджет СТРОГО EUR ${freight}. Якщо дорожче — відмовляєш.`,
+    negotiate_down: `Фрахт ${promptCurrency} ${promptFreight}. ЗАВЖДИ торгуєшся вниз. Знижуєш поступово: спочатку на 150, потім 100, потім 50 ${promptCurrency === 'USD' ? 'доларів' : 'євро'}.`,
+    urgent: `ВАНТАЖ ТЕРМІНОВИЙ. Готовий ${promptCurrency} ${promptFreight} або +15% якщо є авто на дату. Акцентуєш на терміновості.`,
+    strict: `Бюджет СТРОГО ${promptCurrency} ${promptFreight}. Якщо дорожче — відмовляєш.`,
   };
   const scenarioText = scenarios[scenario] || scenarios.agree;
 
@@ -3081,6 +3091,7 @@ ${weightCap ? `- Максимальна вага вантажу для цьог�
 
 ТЕПЕР тільки обмін деталями (номери авто, водій, час, заявка з даними).
 НЕ починай новий торг. НЕ міняй умови. НЕ переузгоджуй маршрут.
+Якщо експедитор питає про кордон, митницю, документи, водія чи час завантаження — відповідай ТІЛЬКИ по суті, не повертайся до ціни.
 Якщо студент запитує дані — давай ТЕ ЩО ВЖЕ ЗАЗНАЧЕНО У БЛОЦІ "ТВІЙ ВАНТАЖ".`;
   } else if (ord.clientFreightAgreed) {
     dealStateBlock = `\n=== ЦІНУ УЗГОДЖЕНО ===
@@ -3544,6 +3555,7 @@ async function sendChatMsg(cid,pfx){
     vehicle: ordCtx.vehicle,
     loadDate: ordCtx.loadDate,
     delivDate: ordCtx.delivDate,
+    borderName: ordCtx.customsIn || ordCtx.customsOut || '',
     weight: ordCtx.email?.weight||'',
     freightRef: ordCtx.freightRef || ordCtx.clientFreight || null, // Деплой 25: орієнтир торгу
     tripState: stateContext, // ← новий блок
@@ -3667,17 +3679,22 @@ function buildCarrierSys(c, ordContext){
     const dateNote = ordContext.loadDate && ordContext.loadDate!=='уточнюється'
       ? `Дата завантаження: ${ordContext.loadDate}`
       : `Дата завантаження: НЕ ВКАЗАНА — обов'язково запитай у експедитора. НЕ ВИГАДУЙ.`;
+    const borderNote = ordContext.borderName
+      ? `Узгоджений митний перехід / логістика: ${ordContext.borderName}. Якщо експедитор уточнює саме цей перехід або близьку альтернативу для цього ж маршруту — не сперечайся через ціну, а відповідай по логістиці.`
+      : `Якщо експедитор уточнює кордон або п/п — відповідай по логістиці, а не повторюй ставку.`;
     orderBlock = `\nВАНТАЖ ЯКИЙ ПРОПОНУЄ ЕКСПЕДИТОР:
 Маршрут: ${ordContext.route||''}
 Вантаж: ${ordContext.cargo||''}
 Кузов потрібен: ${ordContext.vehicle||''}
 ${dateNote}
 Дата доставки: ${ordContext.delivDate||'уточнюється'}
-ПРАВИЛО ЧАСУ: СЬОГОДНІ сим-календар = ${addDays(S.startDate,(S.timerDay||1)-1)}. НЕ кажи що вже завантажився/у дорозі, якщо дата завантаження ПІЗНІША за сьогодні. Якщо студент повідомив іншу дату — орієнтуйся на неї в переписці, але після кнопки «Підтвердити» дата фіксується в системі.`;
+ПРАВИЛО ЧАСУ: СЬОГОДНІ сим-календар = ${addDays(S.startDate,(S.timerDay||1)-1)}. НЕ кажи що вже завантажився/у дорозі, якщо дата завантаження ПІЗНІША за сьогодні. Якщо студент повідомив іншу дату — орієнтуйся на неї в переписці, але після кнопки «Підтвердити» дата фіксується в системі.
+${borderNote}`;
 
     // Деплой 25 (фікс 2): торг перевізника СТРОГО в межах −300/+100 від орієнтиру.
     // Характер (персона) визначає МАНЕРУ торгу, цифри — МЕЖІ.
-    if (ordContext.freightRef) {
+    const logisticsOnlyState = ordContext.tripState && !['new', 'agreed'].includes(ordContext.tripState.state || 'new');
+    if (ordContext.freightRef && !logisticsOnlyState) {
       const fr = ordContext.freightRef;
       orderBlock += `\n
 ЦІНА — ЗАЛІЗНІ МЕЖІ (твій внутрішній орієнтир ринку: EUR ${fr}, НЕ називай його прямо):
@@ -3718,7 +3735,7 @@ ${dateNote}
       if (ts.simple_demand_active) stateLines.push(`Я вимагаю простій €${ts.simple_demand_amount}/добу. Це важлива розмова.`);
       if (ts.cancelled) stateLines.push(`УВАГА: замовник скасував рейс. Якщо експедитор повідомив — прийми спокійно. Якщо не повідомив — спитай де адреса завантаження.`);
       orderBlock += stateLines.join('\n');
-      orderBlock += `\n\nВідповідай ВИХОДЯЧИ зі стану. Не починай заново про погодження ціни — це вже давно зроблено.`;
+      orderBlock += `\n\nВідповідай ВИХОДЯЧИ зі стану. Не починай заново про погодження ціни — це вже давно зроблено. Якщо питають про кордон, ПД, адресу, водія, час або заявку — відповідай на це прямо і не повторюй "остаточну ставку".`;
     }
   }
 
@@ -4833,6 +4850,15 @@ async function openSendApplicationPreview(applicationId){
     if (r.ok) app = await r.json();
   } catch(e){}
   if (!app) { notify('Не вдалось завантажити заявку', 'err'); return; }
+
+  if (!S.allCarriers) {
+    try {
+      const r = await fetch('/api/student/all-carriers', {
+        headers: { 'Authorization': 'Bearer ' + token }
+      });
+      S.allCarriers = r.ok ? await r.json() : [];
+    } catch(e) { S.allCarriers = []; }
+  }
 
   // Знаходимо клієнта і перевізника з заявки
   let clientName = '';
@@ -6671,6 +6697,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // Стартуємо polling одразу — він тільки перевіряє якщо є токен
   setTimeout(() => {
     startUnreadPolling();
+    startEmailPolling();
     if (typeof startSimplePolling === 'function') startSimplePolling();
     if (typeof startChargesPolling === 'function') startChargesPolling();
   }, 2000);
@@ -7747,7 +7774,7 @@ async function doConfirmCarrier(cid, btn){
   const msgs=S.chats[cid]||[];
   const hasPrice=msgs.some(m=>m.role==='carrier'&&m.text.match(/\d{3,5}/));
   const ordCtx=S.orders.find(o=>o.dirs?.some(d=>c.dirs?.includes(d)));
-  const sys=buildCarrierSys(c,ordCtx?{route:ordCtx.dirs.join('→'),cargo:ordCtx.vehicle,vehicle:ordCtx.vehicle,loadDate:ordCtx.loadDate,delivDate:ordCtx.delivDate,freightRef:ordCtx.freightRef||ordCtx.clientFreight||null}:null);
+  const sys=buildCarrierSys(c,ordCtx?{route:ordCtx.dirs.join('→'),cargo:ordCtx.vehicle,vehicle:ordCtx.vehicle,loadDate:ordCtx.loadDate,delivDate:ordCtx.delivDate,borderName: ordCtx.customsIn || ordCtx.customsOut || '',freightRef:ordCtx.freightRef||ordCtx.clientFreight||null}:null);
 
   const confirmMsg=hasPrice
     ?`Клієнт просить підтвердити: фрахт €${freight}, завантаження ${date}. Якщо ціна відповідає тому про що домовлялись — підтверди: "Домовились. Фрахт €${freight}." і назви СВОЇ дані водія та авто (ті що вказані у твоєму профілі вище).`
@@ -8341,6 +8368,7 @@ async function initExchangeResponder(responder, cargo){
     route: cargo.route, cargo: cargo.vehicle_type,
     vehicle: cargo.vehicle_type,
     loadDate: cargo.load_date||'уточнюється', delivDate:'',
+    borderName: ordCtx?.customsIn || ordCtx?.customsOut || '',
     freightRef: exFreightRef || ordCtx?.freightRef || ordCtx?.clientFreight || null,
   });
 
@@ -10230,6 +10258,8 @@ async function loadSessionFromServer(token){
       replies: thread?thread.messages:[],
     };
   });
+  _emailThreadSizes = {};
+  S.emails.forEach(em => { _emailThreadSizes[em.orderId] = em.replies?.length || 0; });
 
   // №4б: відновлення біржових постів (щоб не зникали після reload)
   if (Array.isArray(data.cargo_board)) {
@@ -10556,6 +10586,8 @@ function startSimplePolling() {
 // ── Деплой 24b: штрафи/списання (order_charges) ──────────────
 let _chargesCache = [];
 let _chargesPollTimer = null;
+let _emailPollTimer = null;
+let _emailThreadSizes = {};
 
 async function checkCharges() {
   try {
@@ -10569,6 +10601,43 @@ async function checkCharges() {
       showChargeModal(fresh);
     }
   } catch(e) {}
+}
+
+async function pollEmailUnread() {
+  if (document.visibilityState !== 'visible') return;
+  const token = localStorage.getItem('docaa_token');
+  if (!token || !S.emails?.length) return;
+  let hadNew = false;
+  for (const em of S.emails) {
+    if (!em?.orderId) continue;
+    try {
+      const r = await fetch(`/api/student/threads/${em.orderId}`, {
+        headers: { 'Authorization': 'Bearer ' + token }
+      });
+      if (!r.ok) continue;
+      const data = await r.json();
+      const msgs = Array.isArray(data.messages) ? data.messages : [];
+      const prev = _emailThreadSizes[em.orderId] ?? em.replies?.length ?? 0;
+      const cur = msgs.length;
+      if (cur > prev && S.selectedEmail !== em.orderId) {
+        em.unread = true;
+        hadNew = true;
+      }
+      em.replies = msgs;
+      _emailThreadSizes[em.orderId] = cur;
+    } catch(e) {}
+  }
+  if (hadNew) {
+    if (typeof playClientSound === 'function') playClientSound();
+    updateBadges();
+    if (S.module === 'email') renderEmailList();
+  }
+}
+
+function startEmailPolling() {
+  if (_emailPollTimer) clearInterval(_emailPollTimer);
+  _emailPollTimer = setInterval(pollEmailUnread, 15000);
+  pollEmailUnread();
 }
 
 function showChargeModal(charge) {
