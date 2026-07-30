@@ -1523,10 +1523,31 @@ router.post('/chats/:carrierId/confirm-carrier', STU, async (req, res) => {
         .get(session.id, carrierId);
       const letterScenario = db.prepare('SELECT scenario_id, dist_to_border, dist_after_border, border_name FROM letters WHERE id=?').get(letterId);
       // Перевіряємо чи вже не плановано інциденти для цього letter+carrier
-      const alreadyPlanned = db.prepare(`
+      let alreadyPlanned = db.prepare(`
         SELECT COUNT(*) as cnt FROM incidents
         WHERE session_id=? AND letter_id=? AND state IN ('pending','triggered')
       `).get(session.id, letterId);
+
+      // Якщо pending «завантаження» відкладене на день поза вікном симуляції (кривий рік дати) — перепланувати
+      if (alreadyPlanned.cnt > 0) {
+        const pendingLoad = db.prepare(`
+          SELECT id, payload_json FROM incidents
+          WHERE session_id=? AND letter_id=? AND type='loaded_ok' AND state='pending'
+        `).get(session.id, letterId);
+        if (pendingLoad) {
+          let p = {}; try { p = JSON.parse(pendingLoad.payload_json || '{}'); } catch (e) {}
+          if ((p.target_sim_day != null && p.target_sim_day > 10) ||
+              (p.target_sim_hour_abs != null && p.target_sim_hour_abs > 12 * 10)) {
+            db.prepare(`
+              UPDATE incidents SET state='cancelled', fired_at=datetime('now')
+              WHERE session_id=? AND letter_id=? AND state='pending'
+            `).run(session.id, letterId);
+            alreadyPlanned = { cnt: 0 };
+            console.warn(`[incident-sched] cancelled stuck pending for letter=${letterId.slice(0,8)} (target_sim_day=${p.target_sim_day})`);
+          }
+        }
+      }
+
       if (alreadyPlanned.cnt === 0 && chatForCarrier && letterScenario) {
         incidentScheduler.scheduleInitialIncidents({
           sessionId: session.id,
@@ -1539,6 +1560,10 @@ router.post('/chats/:carrierId/confirm-carrier', STU, async (req, res) => {
           distToBorder: letterScenario.dist_to_border,
           distAfterBorder: letterScenario.dist_after_border,
         });
+      } else if (!chatForCarrier) {
+        console.warn(`[incident-sched] skip: no carrier chat session=${session.id} carrier=${carrierId}`);
+      } else if (!letterScenario) {
+        console.warn(`[incident-sched] skip: letter not found ${letterId}`);
       }
     } catch (e) {
       console.error('scheduleInitialIncidents error:', e.message);
@@ -2226,6 +2251,34 @@ router.post('/applications/:id/send-to-carrier', STU, (req, res) => {
         });
       }
     } catch(e) { console.error('order_late resume:', e.message); }
+
+    // Якщо інциденти ще не заплановані (студент надіслав заявку без confirm-carrier) — плануємо зараз
+    try {
+      const alreadyPlanned = db.prepare(`
+        SELECT COUNT(*) as cnt FROM incidents
+        WHERE session_id=? AND letter_id=? AND state IN ('pending','triggered')
+      `).get(session.id, app.letter_id);
+      if ((alreadyPlanned?.cnt || 0) === 0) {
+        const chatForCarrier = db.prepare('SELECT id FROM carrier_chats WHERE session_id=? AND carrier_id=?')
+          .get(session.id, targetCarrierId);
+        const letterScenario = db.prepare('SELECT scenario_id, dist_to_border, dist_after_border FROM letters WHERE id=?').get(app.letter_id);
+        const op = db.prepare('SELECT carrier_agreed_date FROM order_progress WHERE session_id=? AND letter_id=?')
+          .get(session.id, app.letter_id);
+        if (chatForCarrier && letterScenario) {
+          incidentScheduler.scheduleInitialIncidents({
+            sessionId: session.id,
+            studentId: req.user.id,
+            letterId: app.letter_id,
+            applicationId: app.id,
+            scenarioId: letterScenario.scenario_id,
+            carrierChatId: chatForCarrier.id,
+            loadDateDmy: app.load_date || op?.carrier_agreed_date || null,
+            distToBorder: letterScenario.dist_to_border,
+            distAfterBorder: letterScenario.dist_after_border,
+          });
+        }
+      }
+    } catch (e) { console.error('scheduleInitialIncidents on send-app:', e.message); }
 
     // Деплой 24a Баг 1: скасовуємо реактивне нагадування про заявку
     // (carrier_asks_where_address) бо студент вже надіслав

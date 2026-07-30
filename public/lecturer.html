@@ -562,7 +562,33 @@ async function toggleStudentDetail(studentId){
   det.innerHTML=`<div style="padding:14px 0;text-align:center;color:var(--t3)"><div class="spinner" style="margin:0 auto 8px"></div>Завантаження деталей...</div>`;
 
   try{
-    const data = await api('GET',`/students/${studentId}/details`);
+    let data;
+    try {
+      data = await api('GET',`/students/${studentId}/details`);
+    } catch (e) {
+      // fallback на старий endpoint
+      const sess = await api('GET',`/sessions/${studentId}`);
+      if (!sess || sess.no_session) {
+        det.innerHTML=`<div style="padding:14px 0;text-align:center;color:var(--t3)">Студент ще не починав симуляцію</div>`;
+        return;
+      }
+      data = {
+        session: sess.session,
+        orders: (sess.orders||[]).map(o=>({
+          letter_id:o.letter_id, company:'', dirs:[], status:o.status||'new',
+          client_freight:o.client_freight, carrier_freight:o.carrier_freight,
+          margin:(o.client_freight!=null&&o.carrier_freight!=null)?o.client_freight-o.carrier_freight:null,
+        })),
+        metrics: {
+          closed:(sess.orders||[]).filter(o=>o.status==='done'||o.status==='closed').length,
+          total:8, profit:sess.session?.profit||0, revenue:0, avg_margin_pct:0,
+          email_threads:(sess.email_threads||[]).length,
+          carrier_chats:(sess.chats||[]).length,
+          timer_day:Math.min(sess.session?.timer_day||1,8),
+          is_complete:(sess.session?.timer_day||0)>8,
+        },
+      };
+    }
     renderStudentDetail(studentId, data);
   }catch(e){
     det.innerHTML=`<div style="padding:14px 0;text-align:center;color:var(--red)">Помилка: ${e.message}</div>`;

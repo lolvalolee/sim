@@ -67,7 +67,11 @@ router.get('/groups/:groupId/students', LEC, (req, res) => {
     WHERE gm.group_id = ?
     ORDER BY u.name
   `).all(req.params.groupId);
-  res.json(rows);
+  res.json(rows.map(r => ({
+    ...r,
+    timer_day: r.timer_day != null ? Math.min(Number(r.timer_day) || 0, 8) : null,
+    timer_day_raw: r.timer_day,
+  })));
 });
 
 // POST /api/lecturer/groups/:groupId/students — add student
@@ -239,6 +243,82 @@ router.get('/sessions/:studentId', LEC, (req, res) => {
     orders,
     email_threads: emailThreads.map(t => ({ ...t, messages: JSON.parse(t.messages) })),
     chats: chats.map(c => ({ ...c, messages: JSON.parse(c.messages) })),
+  });
+});
+
+// GET /api/lecturer/students/:studentId/details — картка студента в групі (розгортка)
+router.get('/students/:studentId/details', LEC, (req, res) => {
+  const studentId = req.params.studentId;
+  // Перевіряємо що студент у групі цього лектора
+  const member = db.prepare(`
+    SELECT gm.group_id FROM group_members gm
+    JOIN groups g ON g.id = gm.group_id
+    WHERE gm.student_id=? AND g.lecturer_id=?
+  `).get(studentId, req.user.id);
+  if (!member) return res.status(404).json({ error: 'Student not found' });
+
+  const session = db.prepare('SELECT * FROM sessions WHERE student_id=?').get(studentId);
+  if (!session) return res.json({ session: null, orders: [], metrics: {} });
+
+  const progress = db.prepare('SELECT * FROM order_progress WHERE session_id=?').all(session.id);
+  const letterIds = progress.map(p => p.letter_id).filter(Boolean);
+  let lettersById = {};
+  if (letterIds.length) {
+    const placeholders = letterIds.map(() => '?').join(',');
+    const letters = db.prepare(`SELECT id, company, from_name, dirs, subject FROM letters WHERE id IN (${placeholders})`).all(...letterIds);
+    lettersById = Object.fromEntries(letters.map(l => [l.id, l]));
+  }
+
+  const orders = progress.map(p => {
+    const L = lettersById[p.letter_id] || {};
+    let dirs = [];
+    try { dirs = JSON.parse(L.dirs || '[]'); } catch (e) {}
+    const margin = (p.client_freight != null && p.carrier_freight != null)
+      ? (p.client_freight - p.carrier_freight) : null;
+    return {
+      letter_id: p.letter_id,
+      company: L.company || L.from_name || '',
+      from: L.from_name || '',
+      dirs,
+      status: p.status || p.state || 'new',
+      client_freight: p.client_freight,
+      carrier_freight: p.carrier_freight,
+      margin,
+      carrier_id: p.carrier_id,
+    };
+  });
+
+  const closed = orders.filter(o => ['done', 'closed', 'closed_completed'].includes(o.status)).length;
+  const withMargin = orders.filter(o => o.margin != null);
+  const profit = withMargin.reduce((s, o) => s + (o.margin || 0), 0);
+  const revenue = orders.reduce((s, o) => s + (parseFloat(o.client_freight) || 0), 0);
+  const avgMarginPct = revenue > 0 ? Math.round((profit / revenue) * 1000) / 10 : 0;
+  const emailCount = db.prepare('SELECT COUNT(*) as c FROM email_threads WHERE session_id=?').get(session.id)?.c || 0;
+  const chatCount = db.prepare('SELECT COUNT(*) as c FROM carrier_chats WHERE session_id=?').get(session.id)?.c || 0;
+  const timerDay = Math.min(Number(session.timer_day) || 1, 8);
+
+  res.json({
+    session: {
+      id: session.id,
+      status: session.status,
+      timer_day: timerDay,
+      timer_day_raw: session.timer_day,
+      profit: session.profit,
+      start_date: session.start_date,
+      paused: session.paused,
+    },
+    orders,
+    metrics: {
+      closed,
+      total: Math.max(orders.length, 8),
+      profit: Math.round(session.profit != null ? session.profit : profit),
+      revenue: Math.round(revenue),
+      avg_margin_pct: avgMarginPct,
+      email_threads: emailCount,
+      carrier_chats: chatCount,
+      timer_day: timerDay,
+      is_complete: (session.timer_day || 0) > 8 || session.status === 'completed',
+    },
   });
 });
 

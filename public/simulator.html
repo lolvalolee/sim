@@ -2873,6 +2873,7 @@ async function sendEmailReply(orderId){
   if(!txt){notify('Введіть текст','err');return;}
   if(hasProfanity(txt)){document.getElementById(`pw-${orderId}`).style.display='block';return;}
   em.replies.push({role:'student',text:txt}); ta.value='';
+  saveThreadToServer(orderId); // одразу — щоб polling не стер повідомлення до відповіді AI
   em.replies.push({role:'ai',text:'',loading:true});
   openEmail(orderId);
   // Cross-context: підвантажуємо стан рейсу щоб замовник знав що відбувається
@@ -2891,10 +2892,16 @@ async function sendEmailReply(orderId){
   // Замовник платить студенту, готовий до ref+300. Код тримає згоду в коридорі
   // ref…ref+300 і дає AI жорстку директиву — назвати саме цю цифру.
   const cref = ord?.freightRef || ord?.clientFreight || 0;
-  if (cref > 0 && !ord.freightFixed) {
+  const lastStudentMsg = [...hist].reverse().find(m=>m.role==='user');
+  const priceTalkClient = isPriceTalk(lastStudentMsg?.content);
+  if (cref > 0 && !ord.freightFixed && ord.clientFreightAgreed) {
+    hist.push({ role:'user', content:`\n[СИСТЕМА: фрахт УЖЕ погоджено EUR ${ord.clientFreightAgreed}. НЕ змінюй і НЕ піднімай ціну. Відповідай лише на питання студента.]` });
+  } else if (cref > 0 && !ord.freightFixed && !priceTalkClient) {
+    const hold = ord.clientNegoOffer != null ? ord.clientNegoOffer : clientFirstOffer(cref);
+    hist.push({ role:'user', content:`\n[СИСТЕМА: студент НЕ торгується зараз (питає не про ціну). НЕ називай нову ціну і НЕ піднімай фрахт. Якщо згадаєш суму — лишай поточну EUR ${hold}. Відповідай по суті питання.]` });
+  } else if (cref > 0 && !ord.freightFixed && priceTalkClient) {
     if (ord.clientNegoOffer == null) ord.clientNegoOffer = clientFirstOffer(cref);
-    const lastStudent = [...hist].reverse().find(m=>m.role==='user');
-    const studentAsk = extractOfferNum(lastStudent?.content);
+    const studentAsk = extractOfferNum(lastStudentMsg?.content);
     const r = clientNextOffer(cref, ord.clientNegoOffer, studentAsk);
     ord.clientNegoOffer = r.offer;
     const ceil = roundTo50(cref + 300);
@@ -2934,10 +2941,11 @@ async function saveThreadToServer(orderId){
   const em=S.emails.find(e=>e.orderId===orderId);
   const token=localStorage.getItem('docaa_token');
   if(!em||!token) return;
+  const messages=(em.replies||[]).filter(r=>!r.loading);
   fetch('/api/student/threads/'+orderId,{
     method:'POST',
     headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},
-    body:JSON.stringify({messages:em.replies})
+    body:JSON.stringify({messages})
   }).catch(()=>{});
 }
 
@@ -3104,6 +3112,7 @@ ${weightCap ? `- Максимальна вага вантажу для цьог�
 
 ЕКСПЕДИТОР (з ким ти спілкуєшся): ${(S.user?.name || '').split(' ')[0] || 'експедитор'} (компанія Docaa, ФОП Стефанюк Л.М.).
 ВАЖЛИВО: коли звертаєшся на ім'я, використовуй ТІЛЬКИ "${(S.user?.name || '').split(' ')[0] || ''}". НЕ вигадуй інших імен. Якщо студент представився інакше — можеш використати те ім'я яким він себе назвав. Якщо взагалі не знаєш — пиши без імені ("Добрий день", "Колеги").
+${logisticsDictBlock()}
 
 СЬОГОДНІ: ${todayStr}. Дата завантаження з твого листа: ${ord.loadDate} (може зсунутись у переговорах).
 
@@ -3558,6 +3567,8 @@ async function sendChatMsg(cid,pfx){
     borderName: ordCtx.customsIn || ordCtx.customsOut || '',
     weight: ordCtx.email?.weight||'',
     freightRef: ordCtx.freightRef || ordCtx.clientFreight || null, // Деплой 25: орієнтир торгу
+    carrierFreightAgreed: ordCtx.carrierFreightAgreed || null,
+    carrierNegoOffer: ordCtx.carrierNegoOffer,
     tripState: stateContext, // ← новий блок
   } : null);
   // №5: обмежуємо історію торгу — щоб серія старих відмов не "твердила" AI.
@@ -3569,16 +3580,25 @@ async function sendChatMsg(cid,pfx){
   // і дає AI ЖОРСТКУ директиву: назви саме цю цифру. AI не вигадує число.
   const fref = ordCtx?.freightRef || ordCtx?.clientFreight || 0;
   let negoDirective = '';
-  if (fref > 0 && ordCtx) {
+  const lastStudent = [...fullHist].reverse().find(m=>m.role==='student');
+  const priceTalkCarrier = isPriceTalk(lastStudent?.text);
+  const dealDone = !!(ordCtx && ordCtx.carrierFreightAgreed);
+  const logisticsOnly = ordCtx?.tripState && !['new','agreed'].includes(ordCtx.tripState.state || 'new');
+  if (fref > 0 && ordCtx && (dealDone || logisticsOnly)) {
+    const agreed = ordCtx.carrierFreightAgreed || ordCtx.carrierNegoOffer || '';
+    negoDirective = `\n[СИСТЕМА: угода/рейс уже йде. НЕ змінюй фрахт і НЕ називай нову ціну${agreed?` (погоджено EUR ${agreed})`:''}. Відповідай тільки на питання (кордон, дата, водій, заявка, статус).]`;
+  } else if (fref > 0 && ordCtx && !priceTalkCarrier) {
+    const hold = ordCtx.carrierNegoOffer != null ? ordCtx.carrierNegoOffer : carrierFirstOffer(fref, c.personality || 'local');
+    if (ordCtx.carrierNegoOffer == null) ordCtx.carrierNegoOffer = hold;
+    negoDirective = `\n[СИСТЕМА: студент НЕ торгується зараз (питає не про ціну — кордон/дата/деталi). ЗАБОРОНЕНО знижувати або називати іншу ціну. Якщо згадаєш суму — лишай EUR ${hold}. Відповідай по суті питання.]`;
+  } else if (fref > 0 && ordCtx && priceTalkCarrier) {
     const pers = c.personality || 'local';
-    // Поточна ставка перевізника (стан торгу на рейсі)
     if (ordCtx.carrierNegoOffer == null) {
       ordCtx.carrierNegoOffer = carrierFirstOffer(fref, pers);
     }
-    const lastStudent = [...fullHist].reverse().find(m=>m.role==='student');
     const studentOffer = extractOfferNum(lastStudent?.text);
     const r = carrierNextOffer(fref, ordCtx.carrierNegoOffer, studentOffer, pers);
-    ordCtx.carrierNegoOffer = r.offer; // оновлюємо стан
+    ordCtx.carrierNegoOffer = r.offer;
     const floor = roundTo50(fref - 300);
     if (r.action === 'agree') {
       negoDirective = `\n[ТОРГ — СУВОРА ДИРЕКТИВА: погодься на ціну EUR ${r.offer}. Назви САМЕ цю цифру і підтверди угоду. Не називай іншу.]`;
@@ -3587,7 +3607,6 @@ async function sendChatMsg(cid,pfx){
     } else {
       negoDirective = `\n[ТОРГ — СУВОРА ДИРЕКТИВА: трохи поступись — назви EUR ${r.offer} (не нижче). Назви САМЕ цю цифру, жодної іншої. Мінімум твій EUR ${floor}.]`;
     }
-    // persist ставки перевізника (reload не скине торг)
     try {
       const token=localStorage.getItem('docaa_token');
       fetch(`/api/student/orders/${ordCtx.id}/nego`,{method:'PATCH',
@@ -3689,6 +3708,10 @@ function buildCarrierSys(c, ordContext){
 ${dateNote}
 Дата доставки: ${ordContext.delivDate||'уточнюється'}
 ПРАВИЛО ЧАСУ: СЬОГОДНІ сим-календар = ${addDays(S.startDate,(S.timerDay||1)-1)}. НЕ кажи що вже завантажився/у дорозі, якщо дата завантаження ПІЗНІША за сьогодні. Якщо студент повідомив іншу дату — орієнтуйся на неї в переписці, але після кнопки «Підтвердити» дата фіксується в системі.
+ЗАЛІЗНО ПРО СТАТУС МАШИНИ:
+- Якщо дата завантаження ЩЕ НЕ НАСТАЛА — рейс НЕ почався. НЕ кажи «вже на кордоні», «рейс виконано», «чекаю документи після розвантаження».
+- «завтра» = наступний календарний день після СЬОГОДНІ, не дата завантаження якщо вона через кілька днів.
+- Питають «де машина?» до дати завантаження → «стоїть / готове, чекаємо завантаження [дата]».
 ${borderNote}`;
 
     // Деплой 25 (фікс 2): торг перевізника СТРОГО в межах −300/+100 від орієнтиру.
@@ -3743,6 +3766,7 @@ ${borderNote}`;
 
 ЕКСПЕДИТОР (з ким ти спілкуєшся): ${(S.user?.name || '').split(' ')[0] || 'експедитор'} (компанія Docaa, ФОП Стефанюк Л.М.).
 ВАЖЛИВО: коли звертаєшся на ім'я, використовуй ТІЛЬКИ "${(S.user?.name || '').split(' ')[0] || ''}". НЕ вигадуй інших імен. Якщо студент представився інакше у переписці — можеш використати те ім'я. Якщо не знаєш — пиши без імені.
+${logisticsDictBlock()}
 
 СЬОГОДНІ: ${todayStr}. Усі дати ТІЛЬКИ після цієї. НІКОЛИ не називай дату з минулого. Якщо в замовленні є конкретна дата — використовуй ТОЧНО її.
 
@@ -4427,6 +4451,13 @@ function extractOfferNum(text){
   return (v<100||v>50000)?null:v;
 }
 
+// Чи студент зараз говорить про ціну/фрахт (а не про кордон, дату, водія тощо)
+function isPriceTalk(text){
+  if(!text) return false;
+  if(extractOfferNum(text)!=null) return true;
+  return /цін|фрахт|ставк|€|eur\b|евро|євро|бюджет|скидк|дешев|дорож|торг|пропону|можу\s+за|візьму\s+за|all.?in|оплат/i.test(String(text));
+}
+
 // Варіант 2: знайти рейс за маршрутом, який назвав студент у повідомленні.
 // Детерміновано (за містами + аліаси), НЕ AI. Повертає ord або null.
 function matchOrderByRoute(text, c){
@@ -4611,11 +4642,13 @@ async function reloadEmailThreads(letterId) {
   const ids = letterId ? [letterId] : (S.orders || []).map(o => o.id);
   for (const lid of ids) {
     try {
+      const em = (S.emails || []).find(e => e.orderId === lid);
+      if (em?.replies?.some(r => r.loading)) continue; // не перезаписувати під час відповіді AI
       const r = await fetch(`/api/student/threads/${lid}`, { headers: { Authorization: 'Bearer ' + token } });
       if (!r.ok) continue;
       const data = await r.json();
-      const em = (S.emails || []).find(e => e.orderId === lid);
-      if (em) em.replies = data.messages || [];
+      const msgs = data.messages || [];
+      if (em && msgs.length >= (em.replies?.length || 0)) em.replies = msgs;
     } catch (e) {}
   }
   if (S.module === 'inbox' && typeof renderInbox === 'function') renderInbox();
@@ -6694,6 +6727,7 @@ function stopUnreadPolling() {
 
 document.addEventListener('DOMContentLoaded', () => {
   updateSoundToggleUI();
+  loadLogisticsDictionary().catch(()=>{});
   // Стартуємо polling одразу — він тільки перевіряє якщо є токен
   setTimeout(() => {
     startUnreadPolling();
@@ -8776,10 +8810,49 @@ const DOCAA_DETAILS = {
   tax: 'Є платником єдиного податку (3 група)',
 };
 
-function getRate(ord){
-  // Legacy fallback — для довідки використовуй getRateForSpravka(ctx, o)
-  const dayIdx=(S.timerDay||1)-1;
-  return (S.rates&&S.rates[dayIdx])||41.5;
+// ── Словник логістики (з ODS тестера) — щоб AI не плутав терміни ──
+let _logisticsDictPrompt = null;
+async function loadLogisticsDictionary() {
+  if (_logisticsDictPrompt != null) return _logisticsDictPrompt;
+  try {
+    const r = await fetch('/logistics-dictionary.json');
+    if (!r.ok) throw new Error('no dict');
+    const entries = await r.json();
+    _logisticsDictPrompt = buildLogisticsDictPrompt(entries);
+  } catch (e) {
+    _logisticsDictPrompt = buildLogisticsDictPrompt([]);
+  }
+  return _logisticsDictPrompt;
+}
+function buildLogisticsDictPrompt(entries) {
+  const fallback = [
+    { term:'Замовник', aliases:['клієнт','вантажоотримувач'], definition:'платить за перевезення' },
+    { term:'Перевізник', aliases:[], definition:'їде своїм авто' },
+    { term:'Експедитор', aliases:[], definition:'посередник (студент)' },
+    { term:'Вантажівка', aliases:['фура','машина','авто'], definition:'ТЗ' },
+    { term:'Пункт пропуску', aliases:['погран','кордон','границя'], definition:'перетин кордону UA↔ЄС' },
+    { term:'Замитнення', aliases:['термінал','митниця'], definition:'митне оформлення на виїзд (експорт)' },
+    { term:'Розмитнення', aliases:['термінал','митниця'], definition:'митне очищення на в\'їзді (імпорт)' },
+    { term:'Простій', aliases:[], definition:'платна затримка авто' },
+    { term:'Довантаження', aliases:['LTL','догруз','збірний вантаж'], definition:'кілька клієнтів в одному авто' },
+  ];
+  const list = (entries && entries.length) ? entries : fallback;
+  const lines = list.map(e => {
+    const al = (e.aliases||[]).length ? ` (= ${(e.aliases||[]).join(', ')})` : '';
+    return `- ${e.term}${al}: ${e.definition}`;
+  });
+  return `
+=== СЛОВНИК ГАЛУЗІ (говори природно, не плутай значення) ===
+${lines.join('\n')}
+Правила:
+- кордон/погран/границя/пункт пропуску ≠ митний термінал розмитнення.
+- замитнення = виїзд (експорт); розмитнення = в'їзд (імпорт).
+- завантаження/розвантаження = склади, не кордон.
+- простій = платна затримка, не просто «чекаємо».
+- ролі: замовник платить; перевізник їде; експедитор — посередник. Не плутай хто є хто.`;
+}
+function logisticsDictBlock() {
+  return _logisticsDictPrompt || buildLogisticsDictPrompt([]);
 }
 
 // Курс для довідки: день завантаження або розвантаження (rate_basis), не поточний timerDay
@@ -10657,6 +10730,7 @@ async function pollEmailUnread() {
   let hadNew = false;
   for (const em of S.emails) {
     if (!em?.orderId) continue;
+    if (em.replies?.some(r => r.loading)) continue;
     try {
       const r = await fetch(`/api/student/threads/${em.orderId}`, {
         headers: { 'Authorization': 'Bearer ' + token }
@@ -10670,8 +10744,11 @@ async function pollEmailUnread() {
         em.unread = true;
         hadNew = true;
       }
-      em.replies = msgs;
-      _emailThreadSizes[em.orderId] = cur;
+      // Не затирати локальні повідомлення коротшим серверним знімком (race після send)
+      if (cur >= (em.replies?.length || 0)) {
+        em.replies = msgs;
+        _emailThreadSizes[em.orderId] = cur;
+      }
     } catch(e) {}
   }
   if (hadNew) {

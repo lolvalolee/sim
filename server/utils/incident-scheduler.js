@@ -74,7 +74,40 @@ function dmyToSimDay(startDmy, targetDmy) {
   if (!start || !target) return 1;
   start.setHours(0, 0, 0, 0);
   target.setHours(0, 0, 0, 0);
-  return Math.max(1, Math.round((target - start) / 86400000) + 1);
+  return Math.round((target - start) / 86400000) + 1;
+}
+
+/**
+ * Дата завантаження з угоди часто з іншим роком ніж start_date групи
+ * (шаблони листів 2024 vs старт 2025) → «день 180+» і інциденти ніколи не стріляють.
+ * Шукаємо найближчий день у вікні симуляції 1..8 (+невеликий запас).
+ */
+function resolveLoadSimDay(startDmy, loadDmy, { maxDay = 10, fallbackDay = 2 } = {}) {
+  const start = parseDmy(startDmy);
+  const target = parseDmy(loadDmy);
+  if (!start) return fallbackDay;
+  if (!target) return fallbackDay;
+
+  const candidates = [];
+  const raw = dmyToSimDay(startDmy, loadDmy);
+  candidates.push(raw);
+
+  // Той самий день/місяць у рік старту та ±1 рік
+  for (const y of [start.getFullYear() - 1, start.getFullYear(), start.getFullYear() + 1]) {
+    const d = new Date(y, target.getMonth(), target.getDate());
+    d.setHours(0, 0, 0, 0);
+    const start0 = new Date(start); start0.setHours(0, 0, 0, 0);
+    candidates.push(Math.round((d - start0) / 86400000) + 1);
+  }
+
+  const inWindow = candidates.filter(d => d >= 1 && d <= maxDay);
+  if (inWindow.length) {
+    // Найближчий до «сирого» якщо він у вікні, інакше мінімальний валідний
+    inWindow.sort((a, b) => Math.abs(a - (raw > 0 ? raw : fallbackDay)) - Math.abs(b - (raw > 0 ? raw : fallbackDay)));
+    return inWindow[0];
+  }
+  if (raw < 1) return 1;
+  return fallbackDay;
 }
 
 /** Розбіжність дат після Confirm: клієнт 27 / перевізник 28 або навпаки */
@@ -185,7 +218,9 @@ function scheduleInitialIncidents({
 
   const sess = db.prepare('SELECT start_date FROM sessions WHERE id=?').get(sessionId);
   const loadDmy = loadDateDmy || (loadDateIso ? loadDateIso.slice(0, 10).split('-').reverse().join('.') : null);
-  const loadSimDay = loadDmy && sess?.start_date ? dmyToSimDay(sess.start_date, loadDmy) : 1;
+  const loadSimDay = loadDmy && sess?.start_date
+    ? resolveLoadSimDay(sess.start_date, loadDmy, { maxDay: 10, fallbackDay: 2 })
+    : 2;
   const loadSimHourAbs = (loadSimDay - 1) * 12;
 
   let cumHours = 0;
@@ -496,8 +531,69 @@ function updateOrderState(incident) {
 // ────────────────────────────────────────────────────────────
 // Cron: перевірити заплановані інциденти і запустити готові
 // ────────────────────────────────────────────────────────────
+/**
+ * Pending loaded_ok з target_sim_day > 10 (дата поза вікном симуляції) —
+ * скасовуємо ланцюжок і плануємо заново з resolveLoadSimDay.
+ */
+function repairStuckLoadSchedules(sessionIdFilter) {
+  let rows;
+  if (sessionIdFilter) {
+    rows = db.prepare(`
+      SELECT * FROM incidents
+      WHERE state='pending' AND type='loaded_ok' AND session_id=?
+    `).all(sessionIdFilter);
+  } else {
+    rows = db.prepare(`
+      SELECT * FROM incidents
+      WHERE state='pending' AND type='loaded_ok'
+      LIMIT 50
+    `).all();
+  }
+  for (const inc of rows) {
+    let p = {}; try { p = JSON.parse(inc.payload_json || '{}'); } catch (e) {}
+    const stuck = (p.target_sim_day != null && p.target_sim_day > 10) ||
+      (p.target_sim_hour_abs != null && p.target_sim_hour_abs > 120);
+    if (!stuck) continue;
+
+    const session = db.prepare('SELECT start_date, student_id FROM sessions WHERE id=?').get(inc.session_id);
+    const op = db.prepare('SELECT carrier_id, carrier_agreed_date, dist_to_border FROM order_progress WHERE session_id=? AND letter_id=?')
+      .get(inc.session_id, inc.letter_id);
+    const letter = db.prepare('SELECT scenario_id, dist_to_border, dist_after_border FROM letters WHERE id=?').get(inc.letter_id);
+    if (!session || !op?.carrier_id || !letter) continue;
+
+    const chat = db.prepare('SELECT id FROM carrier_chats WHERE session_id=? AND carrier_id=?')
+      .get(inc.session_id, op.carrier_id);
+    if (!chat) continue;
+
+    db.prepare(`
+      UPDATE incidents SET state='cancelled', fired_at=datetime('now')
+      WHERE session_id=? AND letter_id=? AND state='pending'
+    `).run(inc.session_id, inc.letter_id);
+
+    scheduleInitialIncidents({
+      sessionId: inc.session_id,
+      studentId: session.student_id || inc.student_id,
+      letterId: inc.letter_id,
+      applicationId: inc.application_id,
+      scenarioId: letter.scenario_id || inc.scenario_id,
+      carrierChatId: chat.id,
+      loadDateDmy: op.carrier_agreed_date,
+      distToBorder: letter.dist_to_border,
+      distAfterBorder: letter.dist_after_border,
+    });
+    console.log(`[incident-sched] repaired stuck chain letter=${inc.letter_id.slice(0, 8)}`);
+  }
+}
+
 function runDueIncidents(sessionIdFilter) {
   const now = new Date().toISOString();
+  // Перед перевіркою підтягуємо сим-час (для однієї сесії — з heartbeat context уже синкнуто ззовні)
+  if (sessionIdFilter) {
+    try { simTime.syncSessionTime(sessionIdFilter, { heartbeat: false }); } catch (e) {}
+  }
+  try { repairStuckLoadSchedules(sessionIdFilter); } catch (e) {
+    console.error('[incident-sched] repair:', e.message);
+  }
   let pending;
   if (sessionIdFilter) {
     pending = db.prepare(`
@@ -550,7 +646,7 @@ function runDueIncidents(sessionIdFilter) {
         .get(inc.session_id, inc.letter_id);
       const loadDmy = op?.carrier_agreed_date;
       if (loadDmy && session.start_date) {
-        const loadDay = dmyToSimDay(session.start_date, loadDmy);
+        const loadDay = resolveLoadSimDay(session.start_date, loadDmy, { maxDay: 10, fallbackDay: 1 });
         if (curDay < loadDay) continue;
       }
     }
