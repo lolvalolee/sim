@@ -2819,6 +2819,20 @@ function openEmail(orderId){
       </div>
     </div>`;
   document.getElementById(`escroll-${orderId}`)?.scrollTo(0,9999);
+  focusMsgInput(`rt-${orderId}`);
+}
+
+// Фокус на полі вводу чату/пошти — одразу після відкриття або надсилання.
+// Не крадемо фокус якщо відкрита модалка або користувач друкує в іншому полі.
+function focusMsgInput(elId){
+  const el = document.getElementById(elId);
+  if (!el) return;
+  if (document.querySelector('.modal-ov')) return;
+  const ae = document.activeElement;
+  const typingElsewhere = ae && ae !== el && ae !== document.body &&
+    (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable);
+  if (typingElsewhere) return;
+  el.focus({ preventScroll: true });
 }
 
 // Рендер attachment-картки у потоці чату
@@ -3429,6 +3443,7 @@ function renderChatInCol(col,c,cid,pfx){
       </button>
     </div>`;
   const mc=document.getElementById(`cm-${cid}`); if(mc) mc.scrollTop=mc.scrollHeight;
+  focusMsgInput(`ci-${pfx}-${cid}`);
 }
 
 // №2/9/11/14: скасування угоди з перевізником через кнопку (до завантаження)
