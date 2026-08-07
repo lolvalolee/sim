@@ -15,6 +15,58 @@
 // ── МАРШРУТ і ДАТА ──
 // Перевіряємо строго з обох сторін — якщо не співпадає або не обговорено → reject
 
+/** Остання ціна, яку назвав замовник (ai) у переписці. */
+function extractLastNamedPrice(chatHistory, fromRoles = ['ai', 'assistant']) {
+  const text = String(chatHistory || '');
+  // Розбиваємо нарізно якщо є маркери ролей; інакше — увесь текст
+  const chunks = [];
+  const roleRe = /(?:^|\n)\s*(?:\[)?(ai|assistant|client|замовник|student|user|експедитор)(?:\])?\s*[:：\-]/gim;
+  let lastIdx = 0;
+  let lastRole = null;
+  let m;
+  const re = new RegExp(roleRe.source, 'gim');
+  const matches = [];
+  while ((m = re.exec(text)) !== null) matches.push(m);
+  if (matches.length) {
+    for (let i = 0; i < matches.length; i++) {
+      const role = matches[i][1].toLowerCase();
+      const start = matches[i].index + matches[i][0].length;
+      const end = i + 1 < matches.length ? matches[i + 1].index : text.length;
+      chunks.push({ role, body: text.slice(start, end) });
+    }
+  } else {
+    chunks.push({ role: 'ai', body: text });
+  }
+  const want = new Set(fromRoles.map(r => r.toLowerCase()));
+  // також мапимо українські
+  const roleAlias = { замовник: 'ai', client: 'ai', assistant: 'ai', ai: 'ai', student: 'user', user: 'user', експедитор: 'user' };
+  let last = null;
+  for (const c of chunks) {
+    const r = roleAlias[c.role] || c.role;
+    if (!want.has(r) && !want.has(c.role)) continue;
+    const reNum = /(?:EUR|€|євро|евро)\s*([0-9]{3,5})|([0-9]{3,5})\s*(?:EUR|€|євро|евро)/gi;
+    let nm;
+    while ((nm = reNum.exec(c.body)) !== null) {
+      const v = parseInt(nm[1] || nm[2], 10);
+      if (v >= 100 && v <= 50000) last = v;
+    }
+  }
+  return last;
+}
+
+/** Чи студентська ціна узгоджена з останньою ціною контрагента в чаті. */
+function priceMatchesChat(studentPrice, chatHistory, { side }) {
+  const roles = side === 'client' ? ['ai', 'assistant', 'замовник', 'client'] : ['ai', 'assistant', 'carrier', 'перевізник'];
+  const last = extractLastNamedPrice(chatHistory, roles);
+  if (last == null || studentPrice == null) return { matched: false, last };
+  const p = Number(studentPrice);
+  if (Math.abs(p - last) <= 50) return { matched: true, last, reason: 'equals_last' };
+  // замовник радий меншій; перевізник — більшій
+  if (side === 'client' && p <= last + 50) return { matched: true, last, reason: 'client_lower_or_eq' };
+  if (side === 'carrier' && p >= last - 50) return { matched: true, last, reason: 'carrier_higher_or_eq' };
+  return { matched: false, last };
+}
+
 function buildCarrierCheckPrompt({ chatHistory, route, price, date, carrierName }){
   return `Ти — ${carrierName}, перевізник. Ти переписувався з експедитором компанії Docaa у Viber-стилі.
 
@@ -93,8 +145,10 @@ function buildClientCheckPrompt({ chatHistory, route, price, date, clientName, o
 
 ВАЖЛИВО:
 - Перевіряй усю переписку, не лише останні повідомлення.
+- ГОЛОВНЕ для ціни: бери ОСТАННЮ суму, яку ТИ (замовник) назвав або зафіксував у переписці ("фіксуємо", "домовились", "ок, EUR …"). НЕ орієнтуйся лише на початковий лист, якщо в чаті вже була інша узгоджена цифра.
+- Якщо студент вписав рівно ту суму (або ±50), яку ти останньою назвав/погодив — Verdict: "approve".
 - Якщо студент вписав €2500, а в переписці погодились на €2700 — це OK для тебе (менше = краще для замовника). Verdict: "approve".
-- Якщо студент вписав €2900, а погодились на €2700 — це reject_price.
+- Якщо студент вписав €2900, а ОСТАННЯ твоя узгоджена була €2700 — це reject_price.
 - Маршрут має співпадати з листом і переписки.
 - Дата — якщо співпадає з листом або уточненими у переписці — OK.
 - Reply_message українською, як замовник у листуванні (ділово, без жаргону).
@@ -127,4 +181,6 @@ module.exports = {
   buildCarrierCheckPrompt,
   buildClientCheckPrompt,
   parseAiVerdict,
+  extractLastNamedPrice,
+  priceMatchesChat,
 };

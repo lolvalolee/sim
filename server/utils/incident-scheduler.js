@@ -45,6 +45,31 @@ function kmToSimHours(km) {
   return (km / KM_PER_DAY) * SIM_WORK_HOURS;
 }
 
+/** Імпорт в UA: останній dir = UA, перший ≠ UA (або letters_v2.direction). */
+function isImportLetter(letterId) {
+  try {
+    const v2 = db.prepare('SELECT direction FROM letters_v2 WHERE letter_id=?').get(letterId);
+    if (v2 && v2.direction) {
+      const d = String(v2.direction).toLowerCase();
+      if (d.includes('імпорт') || d.includes('import')) return true;
+      if (d.includes('експорт') || d.includes('export')) return false;
+    }
+  } catch (e) {}
+  try {
+    const letter = db.prepare('SELECT dirs FROM letters WHERE id=?').get(letterId);
+    const dirs = JSON.parse(letter?.dirs || '[]');
+    if (!Array.isArray(dirs) || dirs.length < 2) return false;
+    return dirs[dirs.length - 1] === 'UA' && dirs[0] !== 'UA';
+  } catch (e) {
+    return false;
+  }
+}
+
+/** Сценарії, де без ПД не можна йти далі за кордон. */
+function scenarioNeedsPd(scenarioId) {
+  return [2, 3, 5, 7].includes(Number(scenarioId));
+}
+
 // Допоміжне: now+ms у вигляді ISO
 function nowPlus(ms) {
   return new Date(Date.now() + ms).toISOString();
@@ -251,7 +276,9 @@ function scheduleInitialIncidents({
   const loaded = addStep('loaded_ok', inc.loading_started_to_loaded, { carrier_chat_id: carrierChatId });
 
   let atBorderType = 'at_border_clear';
-  if ([2, 3, 5, 7].includes(scenario)) atBorderType = 'at_border_need_pd';
+  const isImport = isImportLetter(letterId);
+  // ПД потрібна лише на імпорті (в UA); на експорті перевізнику ПД від експедитора не треба
+  if (isImport && [2, 3, 5, 7].includes(scenario)) atBorderType = 'at_border_need_pd';
   if ([4, 6].includes(scenario)) atBorderType = 'at_border_clear';
 
   const atBorder = addStep(atBorderType, hoursToBorder, {
@@ -259,18 +286,27 @@ function scheduleInitialIncidents({
     next_step: 'arrived_terminal',
   });
 
-  const atTerminal = addStep('at_terminal', hoursAfterBorder, { carrier_chat_id: carrierChatId });
-  const askCert = addStep('client_ask_certificate', inc.arrived_terminal_to_ask_cert, {});
+  // Експорт: після кордону — одразу до розвантаження (без терміналу UA і без довідки)
+  let atTerminal = null;
+  let askCert = null;
+  if (isImport) {
+    atTerminal = addStep('at_terminal', hoursAfterBorder, { carrier_chat_id: carrierChatId });
+    askCert = addStep('client_ask_certificate', inc.arrived_terminal_to_ask_cert, {});
+  } else {
+    // експорт: «після кордону» = шлях до розвантаження
+    cumHours += hoursAfterBorder;
+  }
 
   let atUnloadingType = 'at_unloading_arrived';
   if (scenario === 4) atUnloadingType = 'at_unloading_wait';
 
-  const atUnloading = addStep(atUnloadingType, inc.customs_done_to_unloading, { carrier_chat_id: carrierChatId });
+  const unloadDelta = isImport ? inc.customs_done_to_unloading : inc.customs_done_to_unloading;
+  const atUnloading = addStep(atUnloadingType, unloadDelta, { carrier_chat_id: carrierChatId });
   const unloadingDone = addStep('unloading_done', inc.unloading_to_done, { carrier_chat_id: carrierChatId });
   addStep('client_delivery_confirmed', inc.done_to_client_thanks, {});
 
   // ─── СЦЕНАРІЙ-СПЕЦИФІЧНІ ДОПОВНЕННЯ ───────
-  if ([2, 3].includes(scenario)) {
+  if (isImport && [2, 3].includes(scenario)) {
     const pdFromLoad = atBorder.hourAbsFromLoad + inc.at_border_to_client_pd_response;
     insertStep('client_pd_tomorrow', pdFromLoad, {});
     insertStep('client_pd_sent', pdFromLoad + inc.client_pd_response_to_pd_sent, {});
@@ -286,7 +322,8 @@ function scheduleInitialIncidents({
   }
 
   if (scenario === 4) {
-    insertStep('client_threat_fine', atTerminal.hourAbsFromLoad - 2, {});
+    const threatBase = atTerminal ? atTerminal.hourAbsFromLoad - 2 : atUnloading.hourAbsFromLoad - 2;
+    insertStep('client_threat_fine', threatBase, {});
     insertStep('client_no_fine_actually', unloadingDone.hourAbsFromLoad + inc.delivery_to_no_fine, {});
   }
 
@@ -294,14 +331,14 @@ function scheduleInitialIncidents({
     insertStep('client_cancel_order', -12, { is_breaking: true });
   }
 
-  if (scenario === 6) {
+  if (scenario === 6 && isImport && atTerminal) {
     insertStep('carrier_customs_delay', atTerminal.hourAbsFromLoad + 1, { carrier_chat_id: carrierChatId });
     insertStep('client_customs_will_delay', atTerminal.hourAbsFromLoad + 1.5, {});
     shiftIncidentSimHours(sessionId, letterId,
       ['at_unloading_arrived', 'at_unloading_wait', 'unloading_done', 'client_delivery_confirmed'], 24);
   }
 
-  if (scenario === 7) {
+  if (scenario === 7 && isImport && atTerminal) {
     insertStep('carrier_customs_delay', atTerminal.hourAbsFromLoad + 1, { carrier_chat_id: carrierChatId });
     insertStep('carrier_customs_simple_demand', atTerminal.hourAbsFromLoad + inc.arrived_terminal_to_customs_simple, {
       carrier_chat_id: carrierChatId,
@@ -318,11 +355,11 @@ function scheduleInitialIncidents({
     `).run(sessionId, letterId);
   }
 
-  if (scenario === 8) {
+  if (scenario === 8 && askCert) {
     insertStep('client_docs_error_exw', askCert.hourAbsFromLoad + inc.cert_sent_to_docs_error, {});
   }
 
-  console.log(`[incident-sched] R${scenario}: заплановано інциденти для letter=${letterId.slice(0, 8)} (load sim-день ${loadSimDay})`);
+  console.log(`[incident-sched] R${scenario}: заплановано інциденти для letter=${letterId.slice(0, 8)} (load sim-день ${loadSimDay}, import=${isImport})`);
 }
 
 // ────────────────────────────────────────────────────────────
@@ -651,6 +688,24 @@ function runDueIncidents(sessionIdFilter) {
       }
     }
 
+    // Без ПД не стрибаємо на термінал / довідку / розвантаження (імпорт + need_pd)
+    const postPdTypes = ['at_terminal', 'client_ask_certificate', 'at_unloading_arrived', 'at_unloading_wait',
+      'unloading_done', 'client_delivery_confirmed', 'carrier_customs_delay', 'client_customs_will_delay',
+      'carrier_customs_simple_demand'];
+    if (postPdTypes.includes(inc.type) && scenarioNeedsPd(inc.scenario_id)) {
+      const op = db.prepare('SELECT state FROM order_progress WHERE session_id=? AND letter_id=?')
+        .get(inc.session_id, inc.letter_id);
+      const st = op?.state || '';
+      const pdOk = ['pd_sent', 'at_customs_dst', 'at_unloading', 'unloaded', 'closed'].includes(st);
+      if (!pdOk) continue;
+    }
+
+    // Довідка тільки для імпорту (старі сесії могли мати запланований ask на експорті)
+    if (inc.type === 'client_ask_certificate' && !isImportLetter(inc.letter_id)) {
+      db.prepare(`UPDATE incidents SET state='cancelled', fired_at=? WHERE id=?`).run(now, inc.id);
+      continue;
+    }
+
     try {
       fireIncident(inc);
       firedCount++;
@@ -709,10 +764,16 @@ function runDueDocumentChecks(sessionIdFilter) {
       `).get(doc.session_id, doc.letter_id);
       let v2 = null;
       try { v2 = db.prepare('SELECT rate_basis FROM letters_v2 WHERE letter_id=?').get(doc.letter_id); } catch (e) {}
+      let rateBasisAgreed = null;
+      try {
+        const opRb = db.prepare('SELECT rate_basis_agreed FROM order_progress WHERE session_id=? AND letter_id=?')
+          .get(doc.session_id, doc.letter_id);
+        rateBasisAgreed = opRb?.rate_basis_agreed || null;
+      } catch (e) {}
       const rateInfo = getExpectedFreightRate({
         startDate: sessionFull?.start_date,
         ratesJson: sessionFull?.rates,
-        rateBasis: v2?.rate_basis,
+        rateBasis: rateBasisAgreed || v2?.rate_basis,
         loadDate: app?.load_date,
         unloadDate: app?.unload_date,
       });

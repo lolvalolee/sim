@@ -1075,6 +1075,9 @@ router.post('/orders/:letterId/confirm-client', STU, async (req, res) => {
     loadDate: '', // дата вираховується відносно симуляції — для AI не критично
   };
 
+  // Детермінована перевірка ціни: остання сума від замовника в чаті
+  const priceChat = agreementChecker.priceMatchesChat(parseFloat(price), chatHistory, { side: 'client' });
+
   const prompt = agreementChecker.buildClientCheckPrompt({
     chatHistory,
     route: route || '?',
@@ -1110,6 +1113,15 @@ router.post('/orders/:letterId/confirm-client', STU, async (req, res) => {
     aiVerdict = agreementChecker.parseAiVerdict(aiText);
   } catch (e) {
     return res.status(502).json({ error: 'ai_unavailable', details: String(e).slice(0, 200) });
+  }
+
+  // Якщо AI відхилив ціну, але в чаті замовник сам назвав цю суму — approve по ціні
+  if (aiVerdict.verdict === 'reject_price' && priceChat.matched) {
+    aiVerdict.verdict = 'approve';
+    aiVerdict.mismatches = (aiVerdict.mismatches || []).filter(m => m !== 'price');
+    if (!aiVerdict.reply_message || /чому|не була|у нас же була/i.test(aiVerdict.reply_message)) {
+      aiVerdict.reply_message = `Підтверджую. €${parseFloat(price)}, завантаження ${date}. Готую заявку, скину на пошту.`;
+    }
   }
 
   const { verdict, mismatches, reply_message } = aiVerdict;
@@ -2435,7 +2447,7 @@ router.patch('/chats/:carrierId/lock', STU, (req, res) => {
 router.patch('/orders/:letterId/nego', STU, (req, res) => {
   const session = getSession(req.user.id);
   if (!session) return res.status(404).json({ error: 'No session' });
-  const { carrier_nego_offer, client_nego_offer, carrier_id } = req.body || {};
+  const { carrier_nego_offer, client_nego_offer, carrier_id, rate_basis_agreed } = req.body || {};
   try {
     if (client_nego_offer != null) {
       const v = validateNegoOffer(req.params.letterId, client_nego_offer, 'client');
@@ -2450,6 +2462,13 @@ router.patch('/orders/:letterId/nego', STU, (req, res) => {
     if (op) {
       if (client_nego_offer != null)
         db.prepare('UPDATE order_progress SET client_nego_offer=? WHERE id=?').run(client_nego_offer, op.id);
+      if (rate_basis_agreed != null) {
+        const { normalizeRateBasis } = require('../utils/spravka-utils');
+        const rb = normalizeRateBasis(rate_basis_agreed);
+        try {
+          db.prepare('UPDATE order_progress SET rate_basis_agreed=? WHERE id=?').run(rb, op.id);
+        } catch (e) { /* колонка з'явиться після migrate-v31 */ }
+      }
     }
     // ставка перевізника — в carrier_chats цього перевізника
     if (carrier_id != null && carrier_nego_offer != null) {
@@ -3117,7 +3136,12 @@ router.get('/orders/:letterId/doc-context', STU, (req, res) => {
   `).get(session.id, letterId);
 
   // Перевізник з угоди
-  const op = db.prepare('SELECT carrier_id, client_freight, client_agreed_price, carrier_freight, carrier_plate, vehicle_data FROM order_progress WHERE session_id=? AND letter_id=?').get(session.id, letterId);
+  let op;
+  try {
+    op = db.prepare('SELECT carrier_id, client_freight, client_agreed_price, carrier_freight, carrier_plate, vehicle_data, rate_basis_agreed FROM order_progress WHERE session_id=? AND letter_id=?').get(session.id, letterId);
+  } catch (e) {
+    op = db.prepare('SELECT carrier_id, client_freight, client_agreed_price, carrier_freight, carrier_plate, vehicle_data FROM order_progress WHERE session_id=? AND letter_id=?').get(session.id, letterId);
+  }
   let carrier = null;
   if (op?.carrier_id) {
     carrier = db.prepare('SELECT id, name, person, phone, nationality, edrpou, address FROM carriers WHERE id=?').get(op.carrier_id);
@@ -3133,10 +3157,21 @@ router.get('/orders/:letterId/doc-context', STU, (req, res) => {
   let v2 = null;
   try { v2 = db.prepare('SELECT * FROM letters_v2 WHERE letter_id=?').get(letterId) || null; } catch(e){}
 
+  let rateBasisAgreed = null;
+  try { rateBasisAgreed = op?.rate_basis_agreed || null; } catch (e) {}
+  if (rateBasisAgreed == null && op?.id) {
+    try {
+      const row = db.prepare('SELECT rate_basis_agreed FROM order_progress WHERE id=?').get(op.id);
+      rateBasisAgreed = row?.rate_basis_agreed || null;
+    } catch (e) {}
+  }
+  const letterRateBasis = (v2 && v2.rate_basis) || 'завантаження';
+  const effectiveRateBasis = rateBasisAgreed || letterRateBasis;
+
   const rateInfo = getExpectedFreightRate({
     startDate: session.start_date,
     ratesJson: session.rates,
-    rateBasis: (v2 && v2.rate_basis) || 'завантаження',
+    rateBasis: effectiveRateBasis,
     loadDate: app?.load_date,
     unloadDate: app?.unload_date,
   });
@@ -3154,7 +3189,8 @@ router.get('/orders/:letterId/doc-context', STU, (req, res) => {
     dist_to_border: (v2 && v2.km_before_border) || letter.dist_to_border || 0,
     dist_after_border: (v2 && v2.km_after_border) || letter.dist_after_border || 0,
     incoterms: (v2 && v2.incoterms) || letter.incoterms || '',
-    rate_basis: (v2 && v2.rate_basis) || 'завантаження',
+    rate_basis: effectiveRateBasis,
+    rate_basis_letter: letterRateBasis,
     expected_rate_freight: rateInfo.expected_rate,
     rate_date: rateInfo.rate_date,
     freight_ref: (v2 && v2.freight_ref) || null,

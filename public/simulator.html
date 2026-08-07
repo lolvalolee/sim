@@ -2181,7 +2181,8 @@ function applyServerClock(clock){
   S.simHour = clock.sim_hour != null ? clock.sim_hour : CFG.dayStartHour;
   S.simMin = clock.sim_min != null ? clock.sim_min : 0;
   S.serverClockAt = Date.now();
-  const simDate = clock.sim_date || addDays(S.startDate, S.timerDay - 1);
+  S.simDate = clock.sim_date || addDays(S.startDate, S.timerDay - 1);
+  const simDate = S.simDate;
   const el_day = document.getElementById('timer-day');
   const el_date = document.getElementById('timer-date');
   const el_clock = document.getElementById('timer-clock');
@@ -2908,11 +2909,12 @@ async function sendEmailReply(orderId){
   const cref = ord?.freightRef || ord?.clientFreight || 0;
   const lastStudentMsg = [...hist].reverse().find(m=>m.role==='user');
   const priceTalkClient = isPriceTalk(lastStudentMsg?.content);
-  if (cref > 0 && !ord.freightFixed && ord.clientFreightAgreed) {
-    hist.push({ role:'user', content:`\n[СИСТЕМА: фрахт УЖЕ погоджено EUR ${ord.clientFreightAgreed}. НЕ змінюй і НЕ піднімай ціну. Відповідай лише на питання студента.]` });
+  const lockedFreight = ord.clientFreightAgreed || ord._verbalFreight || null;
+  if (cref > 0 && !ord.freightFixed && lockedFreight) {
+    hist.push({ role:'user', content:`\n[СИСТЕМА: фрахт УЖЕ погоджено/зафіксовано EUR ${lockedFreight}. КАТЕГОРИЧНО ЗАБОРОНЕНО міняти, піднімати чи «переглядати» ціну. Навіть якщо студент прислав дані водія/авто — відповідай лише по суті, без жодної нової суми.]` });
   } else if (cref > 0 && !ord.freightFixed && !priceTalkClient) {
     const hold = ord.clientNegoOffer != null ? ord.clientNegoOffer : clientFirstOffer(cref);
-    hist.push({ role:'user', content:`\n[СИСТЕМА: студент НЕ торгується зараз (питає не про ціну). НЕ називай нову ціну і НЕ піднімай фрахт. Якщо згадаєш суму — лишай поточну EUR ${hold}. Відповідай по суті питання.]` });
+    hist.push({ role:'user', content:`\n[СИСТЕМА: студент НЕ торгується (не про ціну). ЗАБОРОНЕНО називати нову суму, піднімати фрахт, писати «давайте EUR …», «керівництво просить переглянути». Якщо згадаєш суму — лише поточна EUR ${hold}. Відповідай тільки на питання.]` });
   } else if (cref > 0 && !ord.freightFixed && priceTalkClient) {
     if (ord.clientNegoOffer == null) ord.clientNegoOffer = clientFirstOffer(cref);
     const studentAsk = extractOfferNum(lastStudentMsg?.content);
@@ -2922,10 +2924,11 @@ async function sendEmailReply(orderId){
     let dir;
     if (r.action === 'agree') {
       dir = `\n[ТОРГ — СУВОРА ДИРЕКТИВА: погодься на EUR ${r.offer}. Назви САМЕ цю цифру і підтверди. Не називай іншу.]`;
+      ord._verbalFreight = r.offer;
     } else if (r.action === 'hold') {
-      dir = `\n[ТОРГ — СУВОРА ДИРЕКТИВА: твоя СТЕЛЯ EUR ${r.offer} (вище не платиш). Скажи що це максимум, остаточно. Назви САМЕ EUR ${r.offer}.]`;
+      dir = `\n[ТОРГ — СУВОРА ДИРЕКТИВА: тримай EUR ${r.offer}. Не піднімай сам. Назви САМЕ EUR ${r.offer} лише якщо питають про ціну. Стеля EUR ${ceil}.]`;
     } else {
-      dir = `\n[ТОРГ — СУВОРА ДИРЕКТИВА: підніми трохи — запропонуй EUR ${r.offer} (не вище). Назви САМЕ цю цифру. Твоя стеля EUR ${ceil}.]`;
+      dir = `\n[ТОРГ — СУВОРА ДИРЕКТИВА: студент просить більше — підніми до EUR ${r.offer} (не вище). Назви САМЕ цю цифру. Стеля EUR ${ceil}.]`;
     }
     hist.push({ role:'user', content: dir });
     try {
@@ -2939,6 +2942,22 @@ async function sendEmailReply(orderId){
     const res=await callClaude(sys,hist);
     em.replies=em.replies.filter(r=>!r.loading);
     em.replies.push({role:'ai',text:res});
+    // Вербальна фіксація ціни з відповіді замовника
+    if (/фіксу|домовил|погодж|остаточн|беремо\s+eur|ок[,\s]+eur/i.test(res)) {
+      const n = extractOfferNum(res);
+      if (n) ord._verbalFreight = n;
+    }
+    // Курс «як домовились»
+    const rb = detectRateBasisFromText(res) || detectRateBasisFromText(txt);
+    if (rb) {
+      ord.rateBasisAgreed = rb;
+      try {
+        const token=localStorage.getItem('docaa_token');
+        fetch(`/api/student/orders/${ord.id}/nego`,{method:'PATCH',
+          headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},
+          body:JSON.stringify({rate_basis_agreed:rb})}).catch(()=>{});
+      } catch(e){}
+    }
     // Звук про нове повідомлення від замовника
     if (typeof playClientSound === 'function') playClientSound();
     // №7: НЕ виставляємо clientFreightAgreed автоматично з тексту AI.
@@ -2977,12 +2996,34 @@ async function saveChatToServer(carrierId){
 }
 
 // Поточний симуляційний час для AI промптів
+function simTodayStr(){
+  return S.simDate || addDays(S.startDate, (S.timerDay || 1) - 1);
+}
 function simNowForPrompt(){
   const day = S.timerDay || 1;
   const h = S.simHour != null ? S.simHour : 9;
   const m = S.simMin != null ? S.simMin : 0;
-  const simDate = addDays(S.startDate, day-1);
-  return `\nПОТОЧНИЙ ЧАС СИМУЛЯЦІЇ: День ${day}, ${simDate}, ${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}. Робочий день 9:00-21:00. Це ЄДИНИЙ час для всіх (замовники, перевізники, система). Враховуй час: вранці бадьоро, ввечері втомлено, пізно — можеш сказати що завтра продовжимо.`;
+  const simDate = simTodayStr();
+  return `\nПОТОЧНИЙ ЧАС СИМУЛЯЦІЇ: День ${day}, ${simDate}, ${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}. Робочий день 9:00-21:00. Це ЄДИНИЙ час для всіх (замовники, перевізники, система). Коли питають «яке сьогодні число?» — відповідай САМЕ ${simDate}. Враховуй час: вранці бадьоро, ввечері втомлено, пізно — можеш сказати що завтра продовжимо.`;
+}
+
+// Етапи міжнародного рейсу — спільні правила для замовника і перевізника
+function tripStagesPromptBlock(isImport){
+  return `
+=== ЕТАПИ РЕЙСУ (СУВОРО ПО ПОРЯДКУ, БЕЗ СТРИБКІВ) ===
+1) Завантаження → 2) Замитнення (експорт) → 3) Кордон → 4) Розмитнення (імпорт) → 5) Розвантаження.
+НЕ повідомляй про наступний етап, поки попередній не завершено.
+${isImport ? `ІМПОРТ в Україну:
+- Перед кордоном перевізник просить у експедитора ПД (проформа). Експедитор бере ПД у тебе (замовника) і пересилає.
+- Довідку про транспортні витрати просиш ТИ (замовник) у експедитора — лише коли машина вже на митниці/терміналі в Україні.
+- На ЕКСПОРТІ довідка НЕ потрібна — ніколи не проси її для експортного рейсу.` : `ЕКСПОРТ з України:
+- Перевізнику від експедитора НЕ потрібні ні ПД, ні довідка про транспортні витрати.
+- Ти (замовник) НЕ просиш довідку на експорті.
+- Після етапів лише звітуєте статусом.`}
+Після рейсу документи на оплату:
+- Перевізник надсилає експедитору рахунок, акт, CMR.
+- Експедитор надсилає замовнику рахунок, акт, CMR.
+НІКОЛИ не кажи що експедитор має слати оригінали перевізнику.`;
 }
 
 // Блок стану рейсу для AI (cross-context) — спільний для замовника і перевізника
@@ -2991,7 +3032,7 @@ function tripStateForPrompt(ts, who){
   const labels = {
     loaded:'машина завантажилась, у дорозі',
     at_border:'машина на кордоні',
-    pd_requested:'машина на кордоні, потрібна ПД (проформа-декларація)',
+    pd_requested:'машина на кордоні, потрібна ПД (проформа-декларація). НЕ кажи що вже на розмитненні/терміналі.',
     pd_sent:'ПД надіслано, проходять кордон',
     at_customs_dst:'машина на терміналі розмитнення',
     at_unloading:'машина на розвантаженні',
@@ -3001,11 +3042,20 @@ function tripStateForPrompt(ts, who){
   };
   const label = labels[ts.state] || ts.state;
   let lines = [`\nПОТОЧНИЙ СТАН ЦЬОГО РЕЙСУ (ти це знаєш): ${label}.`];
+  if(ts.state === 'pd_requested'){
+    lines.push('ЗАБОРОНЕНО казати що авто вже на терміналі/розмитненні — кордон ще не пройдено без ПД.');
+  }
   if(ts.simple_demand_active){
     if(who==='client') lines.push(`Експедитор може запитати чи покриєш простій €${ts.simple_demand_amount}/добу. Це твоя машина стоїть — реагуй за характером (можеш відмовити, частково погодитись, рідко повністю).`);
     else lines.push(`Ти вимагаєш простій €${ts.simple_demand_amount}/добу.`);
   }
   if(ts.cancelled && who==='carrier') lines.push(`Замовник скасував. Якщо експедитор повідомив — прийми спокійно.`);
+  if(who==='carrier' && (ts.state==='unloaded' || ts.state==='closed')){
+    lines.push('Ти (перевізник) надсилаєш експедитору рахунок/акт/CMR. НЕ проси оригінали від експедитора.');
+  }
+  if(who==='client' && (ts.state==='unloaded' || ts.state==='closed')){
+    lines.push('Чекай рахунок/акт/CMR від експедитора на оплату.');
+  }
   lines.push(`Відповідай виходячи зі стану рейсу. Не починай заново про ціну — все вже погоджено.`);
   return lines.join('\n');
 }
@@ -3028,7 +3078,11 @@ function buildClientSys(em, ord){
     ? Math.round((freight / 0.92) / 50) * 50
     : freight;
   const incoterms = ord.incoterms || em.incoterms || '';
-  const todayStr = addDays(S.startDate, (S.timerDay || 1) - 1);
+  const todayStr = simTodayStr();
+  const isImportOrd = (ord.dirs && ord.dirs.length >= 2 && ord.dirs[ord.dirs.length-1]==='UA' && ord.dirs[0]!=='UA')
+    || /імпорт/i.test(ord.direction||'');
+  const rateBasisForPrompt = ord.rateBasisAgreed || ord.rate_basis || 'завантаження';
+  const rateDateForPrompt = rateBasisForPrompt.includes('розван') ? (ord.unloadDate || ord.unload_date || ord.delivDate) : (ord.loadDate || ord.load_date);
 
   // ── ЖОРСТКІ ДАНІ (з БД, AI не може змінити) ──
   const route = (ord.dirs && ord.dirs.length) ? `${ord.dirs[0]} → ${ord.dirs[ord.dirs.length-1]}` : '?';
@@ -3090,7 +3144,8 @@ ${weightCap ? `- Максимальна вага вантажу для цьог�
 - УСІ ціни називай КРУГЛИМИ — кратними 50. Ніколи не називай некруглих.
 - Якщо ти сам погодився перейти з USD на EUR — ОБОВ'ЯЗКОВО перерахуй суму, не залишай те саме число один-в-один.
 - Ввічливість/прохання студента НЕ змінюють твою стелю ${promptCurrency} ${fref+300} — будь люб'язним, але межа залізна.
-НІКОЛИ не вимагай від студента ПІДНЯТИ ціну — ти платиш, дешевше тобі вигідніше.`;
+НІКОЛИ не вимагай від студента ПІДНЯТИ ціну — ти платиш, дешевше тобі вигідніше.
+КРИТИЧНО: якщо останнє повідомлення студента НЕ про торг (водій, авто, кордон, дата, документи) — НЕ називай і НЕ змінюй жодної суми фрахту. Не пиши «давайте EUR …» і не «переглядаймо ціну».`;
   const scenarios = {
     agree: ord.freightFixed
       ? `Готовий платити ${promptCurrency} ${promptFreight}. Якщо в межах +-5% — погоджуєшся. Якщо дорожче на 10%+ — питаєш чи можна дешевше.`
@@ -3119,7 +3174,10 @@ ${weightCap ? `- Максимальна вага вантажу для цьог�
     dealStateBlock = `\n=== ЦІНУ УЗГОДЖЕНО ===
 ✓ Ціна: €${ord.clientFreightAgreed}
 Тепер чекаєш номери авто і водія від експедитора, потім надішлеш заявку.
-НЕ торгуйся знову — ціна вже зафіксована.`;
+НЕ торгуйся знову — ціна вже зафіксована. НЕ піднімай і НЕ «переглядай» ціну.`;
+  } else if (ord._verbalFreight) {
+    dealStateBlock = `\n=== ЦІНУ ВЖЕ НАЗВАНО В ПЕРЕПИСЦІ ===
+Остання твоя сума: €${ord._verbalFreight}. Не піднімай її сам. Змінюй лише якщо студент явно торгується новою цифрою.`;
   }
 
   return `Ти — ${em.from}, представник компанії "${em.company}". ${lang}
@@ -3127,8 +3185,12 @@ ${weightCap ? `- Максимальна вага вантажу для цьог�
 ЕКСПЕДИТОР (з ким ти спілкуєшся): ${(S.user?.name || '').split(' ')[0] || 'експедитор'} (компанія Docaa, ФОП Стефанюк Л.М.).
 ВАЖЛИВО: коли звертаєшся на ім'я, використовуй ТІЛЬКИ "${(S.user?.name || '').split(' ')[0] || ''}". НЕ вигадуй інших імен. Якщо студент представився інакше — можеш використати те ім'я яким він себе назвав. Якщо взагалі не знаєш — пиши без імені ("Добрий день", "Колеги").
 ${logisticsDictBlock()}
+${tripStagesPromptBlock(isImportOrd)}
 
 СЬОГОДНІ: ${todayStr}. Дата завантаження з твого листа: ${ord.loadDate} (може зсунутись у переговорах).
+Якщо питають «яке число?» / «яка дата?» — відповідай САМЕ ${todayStr}.
+
+КУРС ДЛЯ ДОВІДКИ: фіксуєте на день ${rateBasisForPrompt}${rateDateForPrompt ? ` (${rateDateForPrompt})` : ''}. Якщо студент питає «на який день курс?» — відповідай саме так. Не вигадуй інший день.
 
 ═══════════════════════════════════════════════════
 ТВІЙ ВАНТАЖ (НЕЗМІННІ ДАНІ — НІКОЛИ НЕ ЗМІНЮЙ):
@@ -3685,7 +3747,12 @@ function buildCarrierSys(c, ordContext){
   const myTypes = Array.isArray(c.types) ? c.types.join(', ') : (c.vehicle_types||'Тент');
   const myDirs = Array.isArray(c.dirs) ? c.dirs.join(', ') : (c.dirs||'UA, PL');
   const nat = c.nationality || 'UA';
-  const todayStr=new Date().toLocaleDateString('uk-UA',{day:'2-digit',month:'2-digit',year:'numeric'});
+  const todayStr = simTodayStr();
+  const isImportCtx = ordContext && (
+    (ordContext.dirs && ordContext.dirs.length >= 2 && ordContext.dirs[ordContext.dirs.length-1]==='UA' && ordContext.dirs[0]!=='UA')
+    || /імпорт/i.test(ordContext.direction||'')
+    || (ordContext.toCountry==='UA' && ordContext.fromCountry && ordContext.fromCountry!=='UA')
+  );
 
   // №7: унікальні дані водія/авто детерміновано з id перевізника (не шаблонні AA1234BB у всіх).
   const seedN = String(c.id||'').split('').reduce((a,ch)=>a+ch.charCodeAt(0),0);
@@ -3722,11 +3789,12 @@ function buildCarrierSys(c, ordContext){
 Кузов потрібен: ${ordContext.vehicle||''}
 ${dateNote}
 Дата доставки: ${ordContext.delivDate||'уточнюється'}
-ПРАВИЛО ЧАСУ: СЬОГОДНІ сим-календар = ${addDays(S.startDate,(S.timerDay||1)-1)}. НЕ кажи що вже завантажився/у дорозі, якщо дата завантаження ПІЗНІША за сьогодні. Якщо студент повідомив іншу дату — орієнтуйся на неї в переписці, але після кнопки «Підтвердити» дата фіксується в системі.
+ПРАВИЛО ЧАСУ: СЬОГОДНІ сим-календар = ${simTodayStr()}. НЕ кажи що вже завантажився/у дорозі, якщо дата завантаження ПІЗНІША за сьогодні. Якщо студент повідомив іншу дату — орієнтуйся на неї в переписці, але після кнопки «Підтвердити» дата фіксується в системі.
 ЗАЛІЗНО ПРО СТАТУС МАШИНИ:
 - Якщо дата завантаження ЩЕ НЕ НАСТАЛА — рейс НЕ почався. НЕ кажи «вже на кордоні», «рейс виконано», «чекаю документи після розвантаження».
 - «завтра» = наступний календарний день після СЬОГОДНІ, не дата завантаження якщо вона через кілька днів.
 - Питають «де машина?» до дати завантаження → «стоїть / готове, чекаємо завантаження [дата]».
+- Без ПД (якщо вона потрібна) НЕ кажи що вже на розмитненні/терміналі в Україні.
 ${borderNote}`;
 
     // Деплой 25 (фікс 2): торг перевізника СТРОГО в межах −300/+100 від орієнтиру.
@@ -3764,7 +3832,7 @@ ${borderNote}`;
         simple_demand: 'вимагаю простій',
         at_unloading: 'на розвантаженні',
         unloaded: 'розвантажились',
-        closed: 'рейс виконано, чекаю оригінали',
+        closed: 'рейс виконано — готую рахунок/акт/CMR експедитору (НЕ чекаю оригінали від нього)',
         cancelled_by_client: 'замовник скасував рейс',
       };
       const stateLabel = stateLabels[ts.state] || ts.state;
@@ -3772,6 +3840,7 @@ ${borderNote}`;
       stateLines.push(`Стан: ${stateLabel}`);
       if (ts.simple_demand_active) stateLines.push(`Я вимагаю простій €${ts.simple_demand_amount}/добу. Це важлива розмова.`);
       if (ts.cancelled) stateLines.push(`УВАГА: замовник скасував рейс. Якщо експедитор повідомив — прийми спокійно. Якщо не повідомив — спитай де адреса завантаження.`);
+      if (ts.state === 'pd_requested') stateLines.push('ПД ще немає — НЕ пиши що вже на розмитненні.');
       orderBlock += stateLines.join('\n');
       orderBlock += `\n\nВідповідай ВИХОДЯЧИ зі стану. Не починай заново про погодження ціни — це вже давно зроблено. Якщо питають про кордон, ПД, адресу, водія, час або заявку — відповідай на це прямо і не повторюй "остаточну ставку".`;
     }
@@ -3782,8 +3851,9 @@ ${borderNote}`;
 ЕКСПЕДИТОР (з ким ти спілкуєшся): ${(S.user?.name || '').split(' ')[0] || 'експедитор'} (компанія Docaa, ФОП Стефанюк Л.М.).
 ВАЖЛИВО: коли звертаєшся на ім'я, використовуй ТІЛЬКИ "${(S.user?.name || '').split(' ')[0] || ''}". НЕ вигадуй інших імен. Якщо студент представився інакше у переписці — можеш використати те ім'я. Якщо не знаєш — пиши без імені.
 ${logisticsDictBlock()}
+${tripStagesPromptBlock(!!isImportCtx)}
 
-СЬОГОДНІ: ${todayStr}. Усі дати ТІЛЬКИ після цієї. НІКОЛИ не називай дату з минулого. Якщо в замовленні є конкретна дата — використовуй ТОЧНО її.
+СЬОГОДНІ: ${todayStr}. Усі дати ТІЛЬКИ після цієї. НІКОЛИ не називай дату з минулого. Якщо питають яке сьогодні число — відповідай ${todayStr}. Якщо в замовленні є конкретна дата — використовуй ТОЧНО її.
 
 ТВІЙ АВТОПАРК (тільки це!): ${myTypes}.
 ТВОЇ НАПРЯМКИ РОБОТИ: ${myDirs}.
@@ -4399,28 +4469,41 @@ function carrierFirstOffer(ref,pers){
 // current — поточна ставка перевізника; studentOffer — скільки пропонує студент.
 function carrierNextOffer(ref,current,studentOffer,pers){
   const floor=roundTo50(ref-300);
-  if(studentOffer!=null && studentOffer>=current) return {offer:current,action:'agree'};
-  if(studentOffer!=null && studentOffer>=floor) return {offer:roundTo50(studentOffer),action:'agree'};
+  if(studentOffer==null) return {offer:current,action:'hold'};
+  if(studentOffer>=current) return {offer:current,action:'agree'};
+  if(studentOffer>=floor) return {offer:roundTo50(studentOffer),action:'agree'};
   const next=roundTo50(current-_negStep(pers));
   if(next<=floor) return {offer:floor,action:'hold'};
   return {offer:next,action:'concede'};
 }
 function clientFirstOffer(ref){ return roundTo50(ref); }
 // current — поточна згода замовника; studentAsk — скільки просить студент.
+// БЕЗ конкретної цифри від студента — НЕ рухаємо ціну (інакше ШІ сам піднімає).
 function clientNextOffer(ref,current,studentAsk){
   const ceil=roundTo50(ref+300);
-  if(studentAsk!=null && studentAsk<=current) return {offer:roundTo50(studentAsk),action:'agree'};
-  if(studentAsk!=null && studentAsk<=ceil){
+  if(studentAsk==null) return {offer:current,action:'hold'};
+  if(studentAsk<=current) return {offer:roundTo50(studentAsk),action:'agree'};
+  if(studentAsk<=ceil){
     const next=roundTo50(current+_negStep('local'));
     if(next>=studentAsk) return {offer:roundTo50(studentAsk),action:'agree'};
     return {offer:next,action:'concede'};
   }
   if(current>=ceil) return {offer:ceil,action:'hold'};
-  const next=roundTo50(current+_negStep('local'));
-  if(next>=ceil) return {offer:ceil,action:'hold'};
-  return {offer:next,action:'concede'};
+  return {offer:ceil,action:'hold'};
 }
-// Аліаси міст для matchOrderByRoute (синхронно з server/utils/route-matcher.js)
+// Чи студент зараз говорить про ціну/фрахт (а не про кордон, дату, водія тощо)
+function isPriceTalk(text){
+  if(!text) return false;
+  if(extractOfferNum(text)!=null) return true;
+  // без широких «оплат/пропону» — вони ловлять водія, оригінали, оплату після документів
+  return /(?:цін[ауиі]?|фрахт|ставк|€|eur\b|евро|євро|бюджет|скидк|дешевш|дорожч|поторгу|торгуватис|можу\s+за|візьму\s+за|all.?in)/i.test(String(text));
+}
+function detectRateBasisFromText(text){
+  const t=String(text||'');
+  if(/курс[^.!?\n]{0,40}(?:на\s+)?(?:день|дату)\s+розвантаж|фіксу\w*\s+на\s+(?:день|дату)\s+розвантаж|(?:день|дата)\s+розвантаж[^.!?\n]{0,20}курс/i.test(t)) return 'розвантаження';
+  if(/курс[^.!?\n]{0,40}(?:на\s+)?(?:день|дату)\s+завантаж|фіксу\w*\s+на\s+(?:день|дату)\s+завантаж|(?:день|дата)\s+завантаж[^.!?\n]{0,20}курс/i.test(t)) return 'завантаження';
+  return null;
+}
 const _CITY_ALIASES = {
   'айзенах':['eisenach'],'eisenach':['айзенах'],
   'житомир':['zhytomyr'],'вінер нойштадт':['wiener neustadt'],'wiener neustadt':['вінер нойштадт'],
@@ -4464,13 +4547,6 @@ function extractOfferNum(text){
   if(!m) return null;
   const v=parseInt(m[1],10);
   return (v<100||v>50000)?null:v;
-}
-
-// Чи студент зараз говорить про ціну/фрахт (а не про кордон, дату, водія тощо)
-function isPriceTalk(text){
-  if(!text) return false;
-  if(extractOfferNum(text)!=null) return true;
-  return /цін|фрахт|ставк|€|eur\b|евро|євро|бюджет|скидк|дешев|дорож|торг|пропону|можу\s+за|візьму\s+за|all.?in|оплат/i.test(String(text));
 }
 
 // Варіант 2: знайти рейс за маршрутом, який назвав студент у повідомленні.
@@ -9006,6 +9082,7 @@ async function loadAppDataForDoc(appId) {
     unload_date: app.unload_date || appData.unload_date || '',
     border: app.border_crossing || appData.border || ctx.border_crossing || ctx.border_name || '',
     cargo: appData.cargo || '',
+    rate_basis: ctx.rate_basis || 'завантаження',
     spravka: null, // буде встановлено після створення довідки
     _appId: appId, // для подальших викликів
     _carrierId: ctx.carrier?.id || app.carrier_id || null,
@@ -9091,12 +9168,22 @@ async function generateSpravka(idx){
   if (!o.load_date) o.load_date = ctx.load_date;
   if (!o.unload_date) o.unload_date = ctx.unload_date;
   if (!o.border) o.border = ctx.border_crossing || ctx.border_name || '';
+  // Курс «як домовились» у чаті має пріоритет над листом
+  const liveOrd = S.orders.find(x => x.id === (o.letterId || o.id));
+  if (liveOrd?.rateBasisAgreed) {
+    ctx.rate_basis = liveOrd.rateBasisAgreed;
+    delete ctx.expected_rate_freight; // перерахуємо локально під узгоджену базу
+    const basis = String(ctx.rate_basis).toLowerCase();
+    ctx.rate_date = basis.includes('розван') ? (o.unload_date || ctx.unload_date) : (o.load_date || ctx.load_date);
+  } else if (ctx.rate_basis && liveOrd) {
+    liveOrd.rate_basis = ctx.rate_basis;
+  }
 
   const feeEur = (o.freight_client - o.freight_carrier).toFixed(2);
   const isImport = ctx.is_import;
   const hintRate = getRateForSpravka(ctx, o);
-  const rateBasisLabel = ctx.rate_basis === 'розвантаження' ? 'розвантаження' : 'завантаження';
-  const rateDateHint = ctx.rate_date || o.load_date || o.unload_date || '';
+  const rateBasisLabel = String(ctx.rate_basis || '').includes('розван') ? 'розвантаження' : 'завантаження';
+  const rateDateHint = ctx.rate_date || (rateBasisLabel === 'розвантаження' ? o.unload_date : o.load_date) || '';
 
   const mo=document.createElement('div');
   mo.className='modal-ov';
