@@ -637,23 +637,19 @@ function tripChainIndex(type) {
   for (let i = 0; i < TRIP_CHAIN.length; i++) {
     if (TRIP_CHAIN[i].includes(type)) return i;
   }
-  return -1; // побічні інциденти (ПД tomorrow, proстій, cancel…) — поза ланцюжком
-}
-
-function incidentTargetHour(inc) {
-  try {
-    const p = JSON.parse(inc.payload_json || '{}');
-    if (p.target_sim_hour_abs != null) return Number(p.target_sim_hour_abs);
-    if (p.target_sim_day != null) return (Number(p.target_sim_day) - 1) * 12;
-  } catch (e) {}
-  return 0;
+  return -1; // побічні інциденти (ПД tomorrow, простій, cancel…) — поза ланцюжком
 }
 
 /** Чи є раніший крок ланцюжка ще pending — тоді не стрибаємо вперед. */
 function hasEarlierChainPending(sessionId, letterId, type) {
   const idx = tripChainIndex(type);
   if (idx <= 0) return false;
-  const earlier = TRIP_CHAIN.slice(0, idx).flat();
+  const isImp = isImportLetter(letterId);
+  const earlier = TRIP_CHAIN.slice(0, idx).flat().filter((t) => {
+    // Експорт: термінал UA і довідка не обов'язкові (старі сесії могли мати pending)
+    if (!isImp && (t === 'at_terminal' || t === 'client_ask_certificate')) return false;
+    return true;
+  });
   if (!earlier.length) return false;
   const placeholders = earlier.map(() => '?').join(',');
   const row = db.prepare(`
@@ -773,8 +769,8 @@ function runDueIncidents(sessionIdFilter) {
       if (!pdOk) continue;
     }
 
-    // Довідка тільки для імпорту
-    if (inc.type === 'client_ask_certificate' && !isImportLetter(inc.letter_id)) {
+    // Довідка / термінал UA тільки для імпорту (старі сесії)
+    if ((inc.type === 'client_ask_certificate' || inc.type === 'at_terminal') && !isImportLetter(inc.letter_id)) {
       db.prepare(`UPDATE incidents SET state='cancelled', fired_at=? WHERE id=?`).run(now, inc.id);
       continue;
     }
