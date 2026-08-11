@@ -622,6 +622,78 @@ function repairStuckLoadSchedules(sessionIdFilter) {
   }
 }
 
+/** Основний ланцюжок рейсу (флоу Untitled/Miro). Паралельні типи — на одному кроці. */
+const TRIP_CHAIN = [
+  ['loaded_ok'],
+  ['at_border_clear', 'at_border_need_pd'],
+  ['at_terminal'],
+  ['client_ask_certificate'],
+  ['at_unloading_arrived', 'at_unloading_wait'],
+  ['unloading_done'],
+  ['client_delivery_confirmed'],
+];
+
+function tripChainIndex(type) {
+  for (let i = 0; i < TRIP_CHAIN.length; i++) {
+    if (TRIP_CHAIN[i].includes(type)) return i;
+  }
+  return -1; // побічні інциденти (ПД tomorrow, proстій, cancel…) — поза ланцюжком
+}
+
+function incidentTargetHour(inc) {
+  try {
+    const p = JSON.parse(inc.payload_json || '{}');
+    if (p.target_sim_hour_abs != null) return Number(p.target_sim_hour_abs);
+    if (p.target_sim_day != null) return (Number(p.target_sim_day) - 1) * 12;
+  } catch (e) {}
+  return 0;
+}
+
+/** Чи є раніший крок ланцюжка ще pending — тоді не стрибаємо вперед. */
+function hasEarlierChainPending(sessionId, letterId, type) {
+  const idx = tripChainIndex(type);
+  if (idx <= 0) return false;
+  const earlier = TRIP_CHAIN.slice(0, idx).flat();
+  if (!earlier.length) return false;
+  const placeholders = earlier.map(() => '?').join(',');
+  const row = db.prepare(`
+    SELECT 1 FROM incidents
+    WHERE session_id=? AND letter_id=? AND state='pending' AND type IN (${placeholders})
+    LIMIT 1
+  `).get(sessionId, letterId, ...earlier);
+  return !!row;
+}
+
+/** Імпорт: після запиту довідки не йдемо на розвантаження, поки довідку не прийнято/надіслано. */
+function certificateReadyForUnload(sessionId, letterId) {
+  const ask = db.prepare(`
+    SELECT state FROM incidents
+    WHERE session_id=? AND letter_id=? AND type='client_ask_certificate'
+    ORDER BY scheduled_at DESC LIMIT 1
+  `).get(sessionId, letterId);
+  if (!ask) return true; // довідки в ланцюжку не було (експорт / стара схема)
+  if (ask.state === 'pending') return false;
+  if (ask.state === 'cancelled') return true;
+  // ask triggered/fired — чекаємо документ
+  try {
+    const doc = db.prepare(`
+      SELECT 1 FROM order_documents
+      WHERE session_id=? AND letter_id=? AND doc_type='spravka'
+        AND status IN ('accepted','sent')
+      LIMIT 1
+    `).get(sessionId, letterId);
+    if (doc) return true;
+  } catch (e) {}
+  // fallback: spravka_json у order_progress
+  try {
+    const op = db.prepare(`
+      SELECT spravka_json FROM order_progress WHERE session_id=? AND letter_id=?
+    `).get(sessionId, letterId);
+    if (op?.spravka_json) return true;
+  } catch (e) {}
+  return false;
+}
+
 function runDueIncidents(sessionIdFilter) {
   const now = new Date().toISOString();
   // Перед перевіркою підтягуємо сим-час (для однієї сесії — з heartbeat context уже синкнуто ззовні)
@@ -636,43 +708,39 @@ function runDueIncidents(sessionIdFilter) {
     pending = db.prepare(`
       SELECT * FROM incidents
       WHERE state='pending' AND scheduled_at <= ? AND session_id=?
-      ORDER BY scheduled_at ASC
-      LIMIT 50
+      ORDER BY COALESCE(json_extract(payload_json,'$.target_sim_hour_abs'), 0) ASC, scheduled_at ASC
+      LIMIT 80
     `).all(now, sessionIdFilter);
   } else {
     pending = db.prepare(`
       SELECT * FROM incidents
       WHERE state='pending' AND scheduled_at <= ?
-      ORDER BY scheduled_at ASC
-      LIMIT 100
+      ORDER BY COALESCE(json_extract(payload_json,'$.target_sim_hour_abs'), 0) ASC, scheduled_at ASC
+      LIMIT 120
     `).all(now);
   }
   if (pending.length === 0) return 0;
 
-  // Перевіряємо що session активна (Деплой 24a баг 7: пропускаємо сесії на паузі)
+  // Не більше 1 інциденту на letter за один прохід cron — інакше після стрибка дня
+  // вивалюється вся пачка (loaded→unload→thanks) за одну секунду (Правки_14 / Miro).
+  const firedThisTick = new Set(); // letter_id
   let firedCount = 0;
+
   for (const inc of pending) {
     const session = db.prepare(`SELECT status, paused, timer_day, timer_ms, start_date FROM sessions WHERE id=?`).get(inc.session_id);
     if (!session || session.status === 'stopped') {
       db.prepare(`UPDATE incidents SET state='cancelled', fired_at=? WHERE id=?`).run(now, inc.id);
       continue;
     }
-    // Якщо сесія на паузі — пропускаємо, не запускаємо інцидент
-    if (session.paused) {
-      continue;
-    }
-    // ── A (сим-час): подія не настає раніше за свою сим-годину ──
-    // Кожен етап має target_sim_hour_abs (абсолютна сим-година від старту, коли має
-    // статись). Поточна сим-година сесії = (timer_day-1)*12 + година в дні.
-    // Якщо студент ще не дійшов — НЕ стріляємо. Це рознесло етапи рейсу в часі
-    // (раніше всі вистрілювали разом, бо звіряли лише день).
-    let payload = {}; try { payload = JSON.parse(inc.payload_json || '{}'); } catch(e){}
+    if (session.paused) continue;
+
+    if (inc.letter_id && firedThisTick.has(inc.letter_id)) continue;
+
+    let payload = {}; try { payload = JSON.parse(inc.payload_json || '{}'); } catch (e) {}
     const curSimHourAbs = simTime.timerMsToSimHourAbs(session.timer_ms || 0);
     const curDay = simTime.timerMsToParts(session.timer_ms || 0).timer_day;
     if (payload.target_sim_hour_abs != null) {
-      if (curSimHourAbs < payload.target_sim_hour_abs) {
-        continue;
-      }
+      if (curSimHourAbs < payload.target_sim_hour_abs) continue;
     } else if (payload.target_sim_day != null) {
       if (curDay < payload.target_sim_day) continue;
     }
@@ -688,6 +756,11 @@ function runDueIncidents(sessionIdFilter) {
       }
     }
 
+    // Не стрибати через незавершені кроки ланцюжка (навіть якщо години вже «due» після catch-up)
+    if (inc.letter_id && hasEarlierChainPending(inc.session_id, inc.letter_id, inc.type)) {
+      continue;
+    }
+
     // Без ПД не стрибаємо на термінал / довідку / розвантаження (імпорт + need_pd)
     const postPdTypes = ['at_terminal', 'client_ask_certificate', 'at_unloading_arrived', 'at_unloading_wait',
       'unloading_done', 'client_delivery_confirmed', 'carrier_customs_delay', 'client_customs_will_delay',
@@ -700,25 +773,29 @@ function runDueIncidents(sessionIdFilter) {
       if (!pdOk) continue;
     }
 
-    // Довідка тільки для імпорту (старі сесії могли мати запланований ask на експорті)
+    // Довідка тільки для імпорту
     if (inc.type === 'client_ask_certificate' && !isImportLetter(inc.letter_id)) {
       db.prepare(`UPDATE incidents SET state='cancelled', fired_at=? WHERE id=?`).run(now, inc.id);
       continue;
     }
 
+    // Імпорт (Miro): після запиту довідки — розвантаження лише коли довідку надіслано/прийнято
+    const postCertTypes = ['at_unloading_arrived', 'at_unloading_wait', 'unloading_done', 'client_delivery_confirmed'];
+    if (postCertTypes.includes(inc.type) && isImportLetter(inc.letter_id)) {
+      if (!certificateReadyForUnload(inc.session_id, inc.letter_id)) continue;
+    }
+
     try {
       fireIncident(inc);
       firedCount++;
-      // version НЕ чіпаємо: студент дізнається про подію через пошту/чат (лічильник+звук).
-      // version смикає ТІЛЬКИ лектор (рестарт/стоп/дата). Інакше фронт хибно показує
-      // "лектор оновив сесію" і робить зайвий reload → розсинхрон.
+      if (inc.letter_id) firedThisTick.add(inc.letter_id);
     } catch (e) {
       console.error(`[incident-fire] error ${inc.id}:`, e.message);
       db.prepare(`UPDATE incidents SET state='cancelled', fired_at=? WHERE id=?`).run(now, inc.id);
     }
   }
 
-  if (firedCount) console.log(`[incident-sched] Виконано ${firedCount} інцидентів`);
+  if (firedCount) console.log(`[incident-sched] Виконано ${firedCount} інцидентів (≤1 на рейс/тік)`);
   return firedCount;
 }
 

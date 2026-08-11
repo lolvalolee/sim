@@ -698,9 +698,10 @@ function handlePdDetection(session, carrierId, text) {
   const correctPd = letter?.pd_number || '';
 
   // Чи замовник УЖЕ прислав ПД (інцидент client_pd_sent спрацював)?
+  // fireIncident ставить state='triggered' (історично також 'fired')
   const clientSent = db.prepare(`
     SELECT 1 FROM incidents
-    WHERE session_id=? AND letter_id=? AND type='client_pd_sent' AND state='fired'
+    WHERE session_id=? AND letter_id=? AND type='client_pd_sent' AND state IN ('triggered','fired')
   `).get(session.id, op.letter_id);
 
   const isCorrect = !!clientSent && correctPd && sentPd === correctPd;
