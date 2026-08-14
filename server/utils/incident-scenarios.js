@@ -8,10 +8,16 @@
 const CARRIER_TEXTS = {
   // G — Завантаження пройшло (для всіх рейсів)
   loaded_ok: [
-    'Завантажились. Документи отримали. Виїжаємо.',
-    'Завантаження ок. CMR підписано. У дорозі.',
-    'Завантажились. Документи на руках. Виходимо.',
-    'Все, навантажили. Виходимо на маршрут.',
+    'Завантажились. Документи на руках. Зараз скину скани.',
+    'Завантаження ок. CMR підписано. Комплект документів готую.',
+    'Завантажились. Скани скину окремо.',
+    'Все, навантажили. Документи зібрані — надсилаю.',
+  ],
+  carrier_sends_docs: [
+    'Скинув скани документів після завантаження.',
+  ],
+  carrier_docs_impatient: [
+    'Документи ще не підтвердили. Стоїмо чи виїжджаємо?',
   ],
 
   // Прибуття на кордон без проблем (R1, R6, R8 — гладкі рейси у частині ПД)
@@ -420,6 +426,9 @@ function textPoolForType(type) {
     'client_docs_error_exw': CLIENT_TEXTS.docs_error_exw,
     'client_docs_ok_after_fix': CLIENT_TEXTS.docs_ok_after_fix,
     'client_delivery_confirmed': CLIENT_TEXTS.delivery_confirmed,
+    'client_cargo_docs_verdict': [],
+    'carrier_sends_docs': CARRIER_TEXTS.carrier_sends_docs,
+    'carrier_docs_impatient': CARRIER_TEXTS.carrier_docs_impatient,
     'client_where_is_truck': CLIENT_TEXTS.where_is_truck,
     'client_date_mismatch': CLIENT_TEXTS.date_mismatch_client_waiting,
     'carrier_date_mismatch': CARRIER_TEXTS.date_mismatch_carrier_waiting,

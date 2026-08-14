@@ -548,6 +548,14 @@ body {
 .attach-app-sub { font-size: 10px; color: var(--t3); }
 .attach-app-arrow { color: var(--t3); font-size: 13px; flex-shrink: 0; }
 
+.cargo-pack { margin-top: 8px; background: var(--bg2); border: 1px solid var(--b2); border-radius: 10px; padding: 10px 12px; max-width: 100%; }
+.cargo-pack-hd { font-size: 11px; font-weight: 600; color: var(--t2); margin-bottom: 8px; }
+.cargo-file { display:flex; gap:8px; align-items:center; padding:7px 8px; border-radius:8px; cursor:pointer; }
+.cargo-file:hover { background: var(--bg3); }
+.cargo-file-name { font-size:12px; font-weight:500; color:var(--t1); }
+.cargo-file-sub { font-size:10px; color:var(--t3); }
+.cargo-pack-acts { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
+
 /* Application modal — Transport Order */
 .app-modal-box {
   background: var(--bg); border: 1px solid var(--b1); border-radius: var(--r2);
@@ -2838,7 +2846,9 @@ function focusMsgInput(elId){
 
 // Рендер attachment-картки у потоці чату
 function renderAttachmentCard(orderId, msgIdx, attachment){
-  if (!attachment || !attachment.data) return '';
+  if (!attachment) return '';
+  if (attachment.type === 'cargo_pack') return renderCargoPackCard(attachment, { letterId: orderId });
+  if (!attachment.data) return '';
   const d = attachment.data;
   const fileName = `Заявка_${d.order_number || 'TR'}.pdf`;
   const subText = `Transport Order${d.loading?.date ? ' · ' + d.loading.date : ''}${d.freight?.amount_eur ? ' · €' + d.freight.amount_eur : ''}`;
@@ -3011,8 +3021,9 @@ function simNowForPrompt(){
 function tripStagesPromptBlock(isImport){
   return `
 === ЕТАПИ РЕЙСУ (СУВОРО ПО ПОРЯДКУ, БЕЗ СТРИБКІВ) ===
-1) Завантаження → 2) Замитнення (експорт) → 3) Кордон → 4) Розмитнення (імпорт) → 5) Розвантаження.
+1) Завантаження → перевірка документів замовником («можна їхати») → 2) Замитнення (експорт) → 3) Кордон → 4) Розмитнення (імпорт) → 5) Розвантаження.
 НЕ повідомляй про наступний етап, поки попередній не завершено.
+Після завантаження перевізник скидає скани (CMR, інвойс, пакінг-ліст${isImport ? ', EX1' : ''}). Замовник перевіряє комплект. Без «все гаразд, можна їхати» машина НЕ їде на кордон.
 ${isImport ? `ІМПОРТ в Україну:
 - Перед кордоном перевізник просить у експедитора ПД (проформа). Експедитор бере ПД у тебе (замовника) і пересилає.
 - Довідку про транспортні витрати просиш ТИ (замовник) у експедитора — лише коли машина вже на митниці/терміналі в Україні.
@@ -3030,7 +3041,7 @@ ${isImport ? `ІМПОРТ в Україну:
 function tripStateForPrompt(ts, who){
   if(!ts || !ts.state || ts.state==='new') return '';
   const labels = {
-    loaded:'машина завантажилась, у дорозі',
+    loaded:'машина завантажилась. Документи ще перевіряє замовник — НЕ кажи що вже виїхали на кордон, поки немає «можна їхати».',
     at_border:'машина на кордоні',
     pd_requested:'машина на кордоні, потрібна ПД (проформа-декларація). НЕ кажи що вже на розмитненні/терміналі.',
     pd_sent:'ПД надіслано, проходять кордон',
@@ -3044,6 +3055,10 @@ function tripStateForPrompt(ts, who){
   let lines = [`\nПОТОЧНИЙ СТАН ЦЬОГО РЕЙСУ (ти це знаєш): ${label}.`];
   if(ts.state === 'pd_requested'){
     lines.push('ЗАБОРОНЕНО казати що авто вже на терміналі/розмитненні — кордон ще не пройдено без ПД.');
+  }
+  if(ts.state === 'loaded' && ts.cargo_docs_verdict !== 'ok'){
+    if(who==='carrier') lines.push('Скани після завантаження скидаєш експедитору. Без підтвердження замовника («можна їхати») НЕ виїжджаєш на кордон.');
+    if(who==='client') lines.push('Ти перевіряєш комплект документів. Поки не скажеш «все гаразд, можна їхати» — машина стоїть.');
   }
   if(ts.simple_demand_active){
     if(who==='client') lines.push(`Експедитор може запитати чи покриєш простій €${ts.simple_demand_amount}/добу. Це твоя машина стоїть — реагуй за характером (можеш відмовити, частково погодитись, рідко повністю).`);
@@ -3427,14 +3442,16 @@ function renderChatInCol(col,c,cid,pfx){
       ${msgs.length===0?`<div class="chat-empty-s" style="flex:1"><div style="font-size:20px;opacity:.15">💬</div><div>Представтесь та опишіть вантаж</div></div>`:''}
       ${msgs.map((m, idx)=>{
         const isLoading = m.loading;
-        const isAttachment = m.attachment && m.attachment.type === 'application_to_carrier';
+        const isAppAttach = m.attachment && m.attachment.type === 'application_to_carrier';
+        const isCargoAttach = m.attachment && m.attachment.type === 'cargo_pack';
+        const isAttachment = isAppAttach || isCargoAttach;
         if (m.isSystem && m.system_kind === 'deal_cancelled') {
           return `<div class="cmsg-system" style="align-self:center;max-width:90%;background:rgba(229,115,115,.08);border:1px solid rgba(229,115,115,.25);color:#e57373;padding:8px 12px;border-radius:8px;font-size:11px;line-height:1.5;text-align:center;margin:2px 0"><span style="font-weight:600">⊘ ${escapeHtml(m.text)}</span></div>`;
         }
         let bubbleContent;
         if (isLoading) {
           bubbleContent = `<div class="typing"><div class="td"></div><div class="td"></div><div class="td"></div></div>`;
-        } else if (isAttachment) {
+        } else if (isAppAttach) {
           const data = m.attachment.data || {};
           const fromCity = extractCityFromAddress(data.load_address);
           const toCity = extractCityFromAddress(data.unload_address);
@@ -3454,6 +3471,10 @@ function renderChatInCol(col,c,cid,pfx){
               <span class="chat-app-card-expand">↗ відкрити</span>
             </div>
           `;
+        } else if (isCargoAttach) {
+          const lid = (S.chatLockedLetter && S.chatLockedLetter[cid]) || (S.orders.find(o=>o.carrierId===cid)||{}).id || '';
+          const txt = m.text ? `<div style="font-size:13px;margin-bottom:8px;line-height:1.4">${escapeHtml(m.text)}</div>` : '';
+          bubbleContent = txt + renderCargoPackCard(m.attachment, { letterId: lid });
         } else {
           bubbleContent = escapeHtml(m.text);
         }
@@ -3822,7 +3843,7 @@ ${borderNote}`;
         agreed: 'погодили рейс, чекаємо документів',
         sent_to_carrier: 'заявку отримав, виходимо в рейс',
         loading_day: 'сьогодні дата завантаження',
-        loaded: 'вже завантажились, у дорозі',
+        loaded: 'вже завантажились. Документи ще не підтверджені замовником — НЕ кажи що їдемо на кордон',
         in_transit: 'у дорозі',
         at_border: 'на кордоні',
         pd_requested: 'на кордоні, чекаю ПД від експедитора',
@@ -3841,6 +3862,9 @@ ${borderNote}`;
       if (ts.simple_demand_active) stateLines.push(`Я вимагаю простій €${ts.simple_demand_amount}/добу. Це важлива розмова.`);
       if (ts.cancelled) stateLines.push(`УВАГА: замовник скасував рейс. Якщо експедитор повідомив — прийми спокійно. Якщо не повідомив — спитай де адреса завантаження.`);
       if (ts.state === 'pd_requested') stateLines.push('ПД ще немає — НЕ пиши що вже на розмитненні.');
+      if (ts.state === 'loaded' && ts.cargo_docs_verdict !== 'ok') {
+        stateLines.push('Скани після завантаження скидаєш експедитору. Без підтвердження замовника («можна їхати») НЕ виїжджаєш на кордон.');
+      }
       orderBlock += stateLines.join('\n');
       orderBlock += `\n\nВідповідай ВИХОДЯЧИ зі стану. Не починай заново про погодження ціни — це вже давно зроблено. Якщо питають про кордон, ПД, адресу, водія, час або заявку — відповідай на це прямо і не повторюй "остаточну ставку".`;
     }
@@ -3977,6 +4001,8 @@ function renderChats(){
     if (last) {
       if (last.attachment && last.attachment.type === 'application_to_carrier') {
         previewText = '📋 Заявка';
+      } else if (last.attachment && last.attachment.type === 'cargo_pack') {
+        previewText = '📎 Документи з завантаження';
       } else if (last.text) {
         previewText = last.text.length > 45 ? last.text.slice(0,45) + '…' : last.text;
       }
@@ -6302,8 +6328,112 @@ function renderDocs(){
         <div class="dc-icon">🚛</div><div class="dc-name">Довідка ТВ</div><div class="dc-sub">транспортні витрати</div>
       </div>
     </div>
+    <div id="cargo-docs-inbox" style="margin-top:18px"></div>
     <div id="doc-form-area"></div>
   </div>`;
+  loadCargoDocsCabinet();
+}
+
+function renderCargoPackCard(pack, opts){
+  const files = pack.files || [];
+  const packId = pack.pack_id || pack.id || '';
+  const letterId = (opts && opts.letterId) || '';
+  return `<div class="cargo-pack">
+    <div class="cargo-pack-hd">📎 Документи з завантаження · ${files.length} файл(и)</div>
+    ${files.map(f => `<div class="cargo-file" onclick="openCargoDoc('${f.id}')">
+      <span>📄</span>
+      <div><div class="cargo-file-name">${escapeHtml(f.filename || f.label || '')}</div>
+      <div class="cargo-file-sub">${escapeHtml(f.label || f.doc_type || '')}</div></div>
+    </div>`).join('')}
+    <div class="cargo-pack-acts">
+      ${packId ? `<button class="btn sm" onclick="event.stopPropagation();saveCargoPack('${packId}')">Зберегти в кабінет</button>` : ''}
+      ${letterId ? `<button class="btn sm primary" onclick="event.stopPropagation();forwardCargoPack('${letterId}')">Надіслати замовнику</button>` : ''}
+    </div>
+  </div>`;
+}
+
+async function openCargoDoc(id){
+  try {
+    const token = localStorage.getItem('docaa_token');
+    const r = await fetch('/api/student/cargo-docs/'+id+'/html', { headers: { Authorization: 'Bearer '+token } });
+    if (!r.ok) { notify('Не вдалось відкрити документ','err'); return; }
+    const d = await r.json();
+    const mo = document.createElement('div');
+    mo.className = 'modal-ov';
+    mo.onclick = e => { if (e.target === mo) mo.remove(); };
+    mo.innerHTML = `<div class="modal-box" style="max-width:720px;max-height:90vh;overflow:auto">
+      <div class="modal-title">${escapeHtml(d.filename || 'Документ')}</div>
+      <iframe id="cargo-doc-frame" style="width:100%;height:62vh;border:1px solid var(--b1);border-radius:8px;background:#fff"></iframe>
+      <div style="display:flex;gap:8px;margin-top:12px;justify-content:flex-end">
+        <button class="btn sm" onclick="saveCargoDoc('${id}');this.closest('.modal-ov').remove()">Зберегти в кабінет</button>
+        <button class="btn" onclick="this.closest('.modal-ov').remove()">Закрити</button>
+      </div>
+    </div>`;
+    document.body.appendChild(mo);
+    const fr = mo.querySelector('#cargo-doc-frame');
+    if (fr) fr.srcdoc = d.html || '';
+  } catch(e) { notify('Помилка відкриття','err'); }
+}
+
+async function saveCargoDoc(id){
+  const token = localStorage.getItem('docaa_token');
+  await fetch('/api/student/cargo-docs/'+id+'/save', { method:'POST', headers: { Authorization: 'Bearer '+token } });
+  notify('Збережено в кабінет','ok');
+}
+async function saveCargoPack(packId){
+  const token = localStorage.getItem('docaa_token');
+  await fetch('/api/student/cargo-docs/packs/'+packId+'/save', { method:'POST', headers: { Authorization: 'Bearer '+token } });
+  notify('Пакет збережено в кабінет','ok');
+}
+async function forwardCargoPack(letterId){
+  const token = localStorage.getItem('docaa_token');
+  const r = await fetch('/api/student/orders/'+letterId+'/cargo-docs/forward', {
+    method:'POST', headers: { 'Content-Type':'application/json', Authorization: 'Bearer '+token },
+    body: JSON.stringify({})
+  });
+  const d = await r.json().catch(()=>({}));
+  if (!r.ok || d.ok === false) { notify(d.error === 'no_pack' ? 'Немає документів для надсилання' : 'Не вдалось надіслати','err'); return; }
+  notify('Надіслано замовнику. Чекайте перевірку.','ok');
+  const em = S.emails.find(e => e.orderId === letterId);
+  if (em) {
+    em.replies = em.replies || [];
+    em.replies.push({
+      role: 'student',
+      text: 'Надсилаємо документи з завантаження у вкладенні.',
+      ts: new Date().toISOString(),
+      attachment: { type: 'cargo_pack', pack_id: d.pack_id, files: d.files || [] },
+    });
+    if (typeof saveThreadToServer === 'function') saveThreadToServer(letterId);
+    if (S.selectedEmail === letterId && typeof openEmail === 'function') {
+      try { openEmail(letterId); } catch(e) {}
+    }
+  }
+}
+
+async function loadCargoDocsCabinet(){
+  const el = document.getElementById('cargo-docs-inbox');
+  if (!el) return;
+  try {
+    const token = localStorage.getItem('docaa_token');
+    const r = await fetch('/api/student/cargo-docs', { headers: { Authorization: 'Bearer '+token } });
+    if (!r.ok) return;
+    const data = await r.json();
+    const packs = data.packs || [];
+    if (!packs.length) {
+      el.innerHTML = `<div style="font-size:12px;color:var(--t3)">Документи з завантаження зʼявляться тут після того, як перевізник скине скани.</div>`;
+      return;
+    }
+    el.innerHTML = `<div style="font-size:13px;font-weight:600;margin-bottom:8px">З завантаження (від перевізника)</div>` +
+      packs.map(p => {
+        const v = p.client_verdict === 'ok' ? 'замовник: можна їхати' :
+          p.client_verdict === 'error' ? 'замовник: помилка' :
+          p.client_verdict === 'missing' ? 'замовник: не вистачає' : 'ще не перевірено';
+        return `<div style="border:1px solid var(--b1);border-radius:10px;padding:12px;margin-bottom:10px">
+          <div style="font-size:11px;color:var(--t3);margin-bottom:8px">${escapeHtml(v)}</div>
+          ${renderCargoPackCard({ pack_id: p.id, files: p.files }, { letterId: p.letter_id })}
+        </div>`;
+      }).join('');
+  } catch(e) {}
 }
 
 // Автозаповнення з першого підтвердженого замовлення
@@ -6927,6 +7057,7 @@ function rerenderChatsSidebar() {
     let previewText = '';
     if (last) {
       if (last.attachment && last.attachment.type === 'application_to_carrier') previewText = '📋 Заявка';
+      else if (last.attachment && last.attachment.type === 'cargo_pack') previewText = '📎 Документи з завантаження';
       else if (last.text) previewText = last.text.length > 45 ? last.text.slice(0,45) + '…' : last.text;
     } else previewText = 'Починай розмову';
     return `<div class="chats-item${unread>0?' has-unread':''}${S.selectedCarrier===c.id?' active':''}" onclick="openChatView('${c.id}')" style="padding:12px 14px">

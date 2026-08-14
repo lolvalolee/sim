@@ -25,6 +25,7 @@ const scenariosLib = require('./incident-scenarios');
 const documentChecker = require('./document-checker');
 const { getExpectedFreightRate } = require('./spravka-utils');
 const simTime = require('./sim-time');
+const cargoDocs = require('./cargo-docs');
 
 // Один сим-час = 10 хв реального (день 120хв = 12 сим-год 9:00-21:00)
 // Збігається з CFG.dayDuration=120 у simulator.html
@@ -367,7 +368,31 @@ function scheduleInitialIncidents({
 // ────────────────────────────────────────────────────────────
 function fireIncident(incident) {
   const payload = (() => { try { return JSON.parse(incident.payload_json || '{}'); } catch(e) { return {}; } })();
-  let text = scenariosLib.pickRandom(scenariosLib.textPoolForType(incident.type));
+
+  if (incident.type === 'carrier_sends_docs') {
+    try { cargoDocs.onFireCarrierSendsDocs(incident); } catch (e) {
+      console.error('[cargo-docs] send:', e.message);
+    }
+    db.prepare(`UPDATE incidents SET state='triggered', fired_at=? WHERE id=?`).run(new Date().toISOString(), incident.id);
+    return;
+  }
+
+  let text;
+  if (incident.type === 'client_cargo_docs_verdict') {
+    try { text = cargoDocs.onFireClientVerdict(incident); } catch (e) {
+      text = 'Перевіряємо документи.';
+      console.error('[cargo-docs] verdict:', e.message);
+    }
+  } else if (incident.type === 'carrier_docs_impatient') {
+    const pack = cargoDocs.latestPack(incident.session_id, incident.letter_id);
+    if (pack && pack.student_told_wait) {
+      db.prepare(`UPDATE incidents SET state='cancelled', fired_at=? WHERE id=?`).run(new Date().toISOString(), incident.id);
+      return;
+    }
+    text = cargoDocs.impatientText();
+  } else {
+    text = scenariosLib.pickRandom(scenariosLib.textPoolForType(incident.type));
+  }
   if (!text) {
     console.warn(`[incident-fire] немає тексту для типу ${incident.type}`);
     db.prepare(`UPDATE incidents SET state='cancelled', fired_at=datetime('now') WHERE id=?`).run(incident.id);
@@ -377,7 +402,7 @@ function fireIncident(incident) {
   // Деплой 24b: замовник присилає ПД з РЕАЛЬНИМ номером (letters.pd_number)
   if (incident.type === 'client_pd_sent') {
     const l = db.prepare('SELECT pd_number FROM letters WHERE id=?').get(incident.letter_id);
-    if (l?.pd_number) text = `${text}\nПД: ${l.pd_number}`;
+    if (l?.pd_number) text = `${text}\n\nПД № ${l.pd_number}\nПерешліть перевізнику саме цей номер.`;
   }
 
   const channel = scenariosLib.channelForType(incident.type);
@@ -385,7 +410,16 @@ function fireIncident(incident) {
 
   if (channel === 'carrier') {
     // Пишемо у chat з перевізником
-    const carrierChatId = payload.carrier_chat_id;
+    let carrierChatId = payload.carrier_chat_id;
+    if (!carrierChatId) {
+      const op = db.prepare('SELECT carrier_id FROM order_progress WHERE session_id=? AND letter_id=?')
+        .get(incident.session_id, incident.letter_id);
+      if (op?.carrier_id) {
+        const ch = db.prepare('SELECT id FROM carrier_chats WHERE session_id=? AND carrier_id=?')
+          .get(incident.session_id, op.carrier_id);
+        carrierChatId = ch?.id;
+      }
+    }
     if (!carrierChatId) {
       console.warn(`[incident-fire] немає carrier_chat_id для ${incident.id}`);
       db.prepare(`UPDATE incidents SET state='cancelled', fired_at=datetime('now') WHERE id=?`).run(incident.id);
@@ -441,6 +475,12 @@ function fireIncident(incident) {
 
   // Позначаємо інцидент як виконаний
   db.prepare(`UPDATE incidents SET state='triggered', fired_at=? WHERE id=?`).run(nowIso, incident.id);
+
+  if (incident.type === 'loaded_ok') {
+    try { cargoDocs.scheduleAfterLoad(incident); } catch (e) {
+      console.error('[cargo-docs] schedule:', e.message);
+    }
+  }
 
   // Реактивне планування для R5 — якщо замовник скасував, плануємо
   // інцидент "де заявка?" від перевізника на день завантаження
@@ -773,6 +813,13 @@ function runDueIncidents(sessionIdFilter) {
     if ((inc.type === 'client_ask_certificate' || inc.type === 'at_terminal') && !isImportLetter(inc.letter_id)) {
       db.prepare(`UPDATE incidents SET state='cancelled', fired_at=? WHERE id=?`).run(now, inc.id);
       continue;
+    }
+
+    // Документи після завантаження: кордон лише коли замовник сказав «можна їхати»
+    if (['at_border_clear', 'at_border_need_pd'].includes(inc.type)) {
+      try {
+        if (!cargoDocs.docsOk(inc.session_id, inc.letter_id)) continue;
+      } catch (e) {}
     }
 
     // Імпорт (Miro): після запиту довідки — розвантаження лише коли довідку надіслано/прийнято

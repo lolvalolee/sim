@@ -9,6 +9,8 @@ const incidentScheduler = require('../utils/incident-scheduler');
 const incidentScenarios = require('../utils/incident-scenarios');
 const documentChecker = require('../utils/document-checker');
 const { getExpectedFreightRate } = require('../utils/spravka-utils');
+const { extractPdNumber, isExactPdMatch, mentionsPdWithoutNumber } = require('../utils/pd-utils');
+const cargoDocs = require('../utils/cargo-docs');
 const routeMatcher = require('../utils/route-matcher');
 const simTime = require('../utils/sim-time');
 const sessionProfit = require('../utils/session-profit');
@@ -470,14 +472,18 @@ router.post('/threads/:letterId', STU, (req, res) => {
   if (session.status === 'stopped') return res.status(403).json({ error: 'session_stopped' });
 
   const { messages } = req.body;
-  const existing = db.prepare('SELECT id FROM email_threads WHERE session_id=? AND letter_id=?')
+  const existing = db.prepare('SELECT id, messages FROM email_threads WHERE session_id=? AND letter_id=?')
                      .get(session.id, req.params.letterId);
+  let toSave = Array.isArray(messages) ? messages : [];
   if (existing) {
+    let serverMsgs = [];
+    try { serverMsgs = JSON.parse(existing.messages || '[]'); } catch (e) { serverMsgs = []; }
+    toSave = cargoDocs.mergePreservedPacks(serverMsgs, toSave);
     db.prepare("UPDATE email_threads SET messages=?, updated_at=datetime('now') WHERE id=?")
-      .run(JSON.stringify(messages), existing.id);
+      .run(JSON.stringify(toSave), existing.id);
   } else {
     db.prepare('INSERT INTO email_threads (id,session_id,letter_id,messages) VALUES (?,?,?,?)')
-      .run(uuidv4(), session.id, req.params.letterId, JSON.stringify(messages));
+      .run(uuidv4(), session.id, req.params.letterId, JSON.stringify(toSave));
   }
   res.json({ ok: true });
 });
@@ -499,14 +505,18 @@ router.post('/chats/:carrierId', STU, (req, res) => {
   if (session.status === 'stopped') return res.status(403).json({ error: 'session_stopped' });
 
   const { messages, deal_status } = req.body;
-  const existing = db.prepare('SELECT id FROM carrier_chats WHERE session_id=? AND carrier_id=?')
+  const existing = db.prepare('SELECT id, messages FROM carrier_chats WHERE session_id=? AND carrier_id=?')
                      .get(session.id, req.params.carrierId);
+  let toSave = Array.isArray(messages) ? messages : [];
   if (existing) {
+    let serverMsgs = [];
+    try { serverMsgs = JSON.parse(existing.messages || '[]'); } catch (e) { serverMsgs = []; }
+    toSave = cargoDocs.mergePreservedPacks(serverMsgs, toSave);
     db.prepare("UPDATE carrier_chats SET messages=?, deal_status=?, updated_at=datetime('now') WHERE id=?")
-      .run(JSON.stringify(messages), deal_status || 'none', existing.id);
+      .run(JSON.stringify(toSave), deal_status || 'none', existing.id);
   } else {
     db.prepare('INSERT INTO carrier_chats (id,session_id,carrier_id,messages,deal_status) VALUES (?,?,?,?,?)')
-      .run(uuidv4(), session.id, req.params.carrierId, JSON.stringify(messages), deal_status || 'none');
+      .run(uuidv4(), session.id, req.params.carrierId, JSON.stringify(toSave), deal_status || 'none');
   }
 
   // Q2 — якщо студент відповів на нагадування — пробуємо переносити/скасовувати тригери
@@ -525,6 +535,9 @@ router.post('/chats/:carrierId', STU, (req, res) => {
       try {
         handlePdDetection(session, req.params.carrierId, lastStudentMsg.text);
       } catch (e) { console.error('[pd-detect]', e.message); }
+      try {
+        cargoDocs.handleStudentChat({ session, carrierId: req.params.carrierId, text: lastStudentMsg.text });
+      } catch (e) { console.error('[cargo-docs]', e.message); }
       // №2: скасування угоди тепер через КНОПКУ (cancel-deal endpoint),
       // не через детекцію слів — regex був ненадійний ("все пливло").
     }
@@ -679,32 +692,46 @@ router.post('/chats/:carrierId/cancel-deal', STU, (req, res) => {
 // звіряємо з letters.pd_number ТА чи замовник уже прислав ПД (client_pd_sent fired).
 // Збіг → state=pd_sent, скасування нагадувань, резюме +.
 // Невірний/вигаданий → через 1 сим-год перевізник пише "ПД не вірне", резюме −.
-const PD_REGEX = /\d{2}UA\d{6}\d{6}[A-Z]\d{1,2}/;
+// Невірний/вигаданий → через 1 сим-год перевізник пише "ПД не вірне", резюме −.
 
 function handlePdDetection(session, carrierId, text) {
-  const m = (text || '').match(PD_REGEX);
-  if (!m) return;
-  const sentPd = m[0];
-
-  // Знаходимо рейс цього перевізника, що чекає ПД
   const op = db.prepare(`
     SELECT * FROM order_progress
     WHERE session_id=? AND carrier_id=? AND state IN ('pd_requested','at_border')
     ORDER BY updated_at DESC LIMIT 1
   `).get(session.id, carrierId);
-  if (!op) return; // нема рейсу що чекає ПД — ігноруємо
+  if (!op) return;
+
+  const sentPd = extractPdNumber(text);
+  if (!sentPd) {
+    if (mentionsPdWithoutNumber(text)) {
+      const chat = db.prepare('SELECT * FROM carrier_chats WHERE session_id=? AND carrier_id=?')
+        .get(session.id, carrierId);
+      if (chat) {
+        const msgs = JSON.parse(chat.messages || '[]');
+        msgs.push({
+          role: 'carrier',
+          text: 'ПД без номера не приймаємо. Скиньте повний номер, як у замовника.',
+          time: new Date().toLocaleTimeString('uk', { hour: '2-digit', minute: '2-digit' }),
+          ts: new Date().toISOString(),
+          read: false,
+        });
+        db.prepare('UPDATE carrier_chats SET messages=?, updated_at=? WHERE id=?')
+          .run(JSON.stringify(msgs), new Date().toISOString(), chat.id);
+      }
+    }
+    return;
+  }
 
   const letter = db.prepare('SELECT pd_number FROM letters WHERE id=?').get(op.letter_id);
   const correctPd = letter?.pd_number || '';
 
-  // Чи замовник УЖЕ прислав ПД (інцидент client_pd_sent спрацював)?
-  // fireIncident ставить state='triggered' (історично також 'fired')
   const clientSent = db.prepare(`
     SELECT 1 FROM incidents
     WHERE session_id=? AND letter_id=? AND type='client_pd_sent' AND state IN ('triggered','fired')
   `).get(session.id, op.letter_id);
 
-  const isCorrect = !!clientSent && correctPd && sentPd === correctPd;
+  const isCorrect = !!clientSent && isExactPdMatch(sentPd, correctPd);
 
   if (isCorrect) {
     // ПД вірна → стан pd_sent, скасувати нагадування, резюме +
@@ -2504,6 +2531,12 @@ router.get('/orders/:letterId/trip-state', STU, (req, res) => {
     ORDER BY scheduled_at DESC LIMIT 1
   `).get(session.id, req.params.letterId);
 
+  let cargoDocsVerdict = null;
+  try {
+    const pack = cargoDocs.latestPack(session.id, req.params.letterId);
+    cargoDocsVerdict = pack?.client_verdict || null;
+  } catch (e) {}
+
   res.json({
     state: op.state || 'new',
     loaded_at: op.loaded_at,
@@ -2514,6 +2547,7 @@ router.get('/orders/:letterId/trip-state', STU, (req, res) => {
     simple_demand_active: !!simple,
     simple_demand_amount: simple?.demand_amount || 0,
     simple_paid_by_student: op.simple_paid_by_student || 0,
+    cargo_docs_verdict: cargoDocsVerdict,
   });
 });
 
@@ -3260,6 +3294,56 @@ router.post('/session/resume', STU, (req, res) => {
     const clock = simTime.getSessionClock(session.id);
     res.json({ ok: true, clock });
   } catch(e) { res.status(500).json({ error: e.message }); }
+});
+
+// ── Вантажні документи від перевізника (v1) ──────────────────
+router.get('/cargo-docs', STU, (req, res) => {
+  const session = getSession(req.user.id);
+  if (!session) return res.status(404).json({ error: 'no_session' });
+  try {
+    res.json({ packs: cargoDocs.listForStudent(session.id) });
+  } catch (e) {
+    res.status(500).json({ error: e.message, packs: [] });
+  }
+});
+
+router.get('/cargo-docs/:id/html', STU, (req, res) => {
+  const session = getSession(req.user.id);
+  if (!session) return res.status(404).json({ error: 'no_session' });
+  const doc = cargoDocs.getDoc(session.id, req.params.id);
+  if (!doc) return res.status(404).json({ error: 'not_found' });
+  res.json({ id: doc.id, filename: doc.filename, doc_type: doc.doc_type, html: doc.html });
+});
+
+router.post('/cargo-docs/:id/save', STU, (req, res) => {
+  const session = getSession(req.user.id);
+  if (!session) return res.status(404).json({ error: 'no_session' });
+  const row = cargoDocs.saveDoc(session.id, req.params.id);
+  if (!row) return res.status(404).json({ error: 'not_found' });
+  res.json({ ok: true });
+});
+
+router.post('/cargo-docs/packs/:packId/save', STU, (req, res) => {
+  const session = getSession(req.user.id);
+  if (!session) return res.status(404).json({ error: 'no_session' });
+  cargoDocs.savePack(session.id, req.params.packId);
+  res.json({ ok: true });
+});
+
+router.post('/orders/:letterId/cargo-docs/forward', STU, (req, res) => {
+  const session = getSession(req.user.id);
+  if (!session) return res.status(404).json({ error: 'no_session' });
+  try {
+    const result = cargoDocs.forwardToClient({
+      sessionId: session.id,
+      studentId: session.student_id || req.user.id,
+      letterId: req.params.letterId,
+      docIds: req.body?.doc_ids || [],
+    });
+    res.json(result);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 module.exports = router;
